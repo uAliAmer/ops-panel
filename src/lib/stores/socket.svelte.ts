@@ -4,7 +4,7 @@
  * and dispatches `submission_updated` events to subscribers.
  */
 import { io, type Socket } from 'socket.io-client';
-import { api, pathPrefix } from '$lib/api';
+import { api, pathPrefix, type AssignEvent } from '$lib/api';
 import { DEMO } from '$lib/config';
 
 /**
@@ -16,6 +16,25 @@ export type SubmissionUpdate = {
 	submissionId: string;
 	status?: string;
 	carrierTrouble?: string;
+	/** The background invoice job's progress (workers/erpWorker.js): QUEUED,
+	 *  PROCESSING, then SUCCESS/SETTLED, UNSETTLED/PARTIAL or FAILED. FAILED is
+	 *  sent on every attempt, not only the last — see utils/erpFailureWatch. */
+	erpInvoiceStatus?: string;
+	erpInvoiceUrl?: string | null;
+};
+
+/**
+ * An ADMIN broke an order lock this operator was holding («حجز الطلب»).
+ *
+ * Pushed to the holder's own room rather than broadcast: nobody else needs to
+ * know, and the holder needs to know badly — they were planning their morning
+ * around an order that is no longer theirs. It also lands in the order's
+ * history, so the fact survives a tab that was closed at the time.
+ */
+export type OrderLockBroken = {
+	submissionId: string;
+	orderId: string;
+	by: string;
 };
 
 /** Fired once by the backend's reminderNotifier when a reminder's dueAt passes. */
@@ -50,12 +69,21 @@ export type ChatUnread = {
 	author?: string;
 	body?: string;
 	orderRef?: string | null;
+	/** «المساعد»'s note (backend services/orderBot.js). */
+	bot?: boolean;
+	/** A note that makes no sound: the assignment it reports already rang. */
+	quiet?: boolean;
 };
 
 type Listener = (payload: SubmissionUpdate) => void;
+type AssignListener = (payload: AssignEvent) => void;
+/** workers/assignNudge.js: an order given to me has waited `waited` («3 ساعات») untouched. */
+export type NudgeEvent = { orderId: string; submissionId: string; slug?: string; customer?: string; city?: string; waited?: string };
+type NudgeListener = (payload: NudgeEvent) => void;
 type ReminderListener = (payload: ReminderDue) => void;
+type LockBrokenListener = (payload: OrderLockBroken) => void;
 type ChatListener = (payload: ChatEvent) => void;
-type ChatDeleteListener = (payload: { id: string }) => void;
+type ChatDeleteListener = (payload: { id: string; gone?: boolean }) => void;
 type ChatUnreadListener = (payload: ChatUnread) => void;
 type ChatTypingListener = (payload: { conversationId: string; userId: string }) => void;
 type ChatPrunedListener = (payload: { conversationId: string; by?: string; expired?: boolean }) => void;
@@ -74,8 +102,23 @@ type ChatReadByListener = (payload: {
 function createSocketStore() {
 	let socket: Socket | null = null;
 	let connected = $state(false);
+	/**
+	 * Has this socket dropped at least once? A `connect` after a drop is a
+	 * RECONNECT, and a reconnect means there is a hole: every event the server
+	 * sent while we were away is gone for good — socket.io replays nothing.
+	 * Subscribers use it to go and re-read what they missed over REST.
+	 */
+	let wasDisconnected = false;
+	/** One refresh-and-retry per anonymous handshake; never a loop. */
+	let reauthTried = false;
 	const listeners = new Set<Listener>();
 	const reminderListeners = new Set<ReminderListener>();
+	const lockBrokenListeners = new Set<LockBrokenListener>();
+	// Order assignment: an order landed on me, left me, or who is on changed.
+	const assignedListeners = new Set<AssignListener>();
+	const unassignedListeners = new Set<AssignListener>();
+	const nudgeListeners = new Set<NudgeListener>();
+	const teamListeners = new Set<() => void>();
 	const chatListeners = new Set<ChatListener>();
 	const chatEditListeners = new Set<ChatListener>();
 	const chatDeleteListeners = new Set<ChatDeleteListener>();
@@ -84,10 +127,18 @@ function createSocketStore() {
 	const chatReadByListeners = new Set<ChatReadByListener>();
 	const chatPrunedListeners = new Set<ChatPrunedListener>();
 	const chatPinnedListeners = new Set<ChatPinnedListener>();
+	const reconnectListeners = new Set<() => void>();
 	// Conversations this tab has asked to follow. Re-sent on every connect: the
 	// server's room membership dies with the socket, and this transport
 	// reconnects often on Iraqi mobile data.
 	const joined = new Set<string>();
+
+	/** Drop and re-open, so the handshake runs again with the current token. */
+	function doReauth() {
+		if (!socket) return;
+		socket.disconnect();
+		socket.connect();
+	}
 
 	return {
 		get connected() {
@@ -106,11 +157,25 @@ function createSocketStore() {
 				// `user:<id>` — the room private traffic is addressed to. Read
 				// through a function so a reconnect after a token refresh sends
 				// the CURRENT token rather than the one captured at first
-				// connect. No token (or an expired one) still connects: the
-				// backend keeps the socket anonymous rather than dropping it,
-				// and anonymous simply receives no private rooms.
-				auth: (cb: (data: { token: string | null }) => void) =>
-					cb({ token: api.getToken() }),
+				// connect, and refreshed here first when it is spent.
+				//
+				// That refresh is the point: identity is fixed at handshake time
+				// and never re-checked, so a socket that reconnects with an
+				// expired token stays anonymous for as long as it lives — no
+				// rooms, no chat, no reminders — while every REST call keeps
+				// working, because those refresh on their own 401. A panel left
+				// open past the hour then shows the shape operators reported:
+				// the notification arrives, the chat never moves.
+				//
+				// Still no token, or a refusal — the socket connects anyway. The
+				// backend keeps it anonymous rather than dropping it, and
+				// anonymous simply receives no private rooms.
+				auth: (cb: (data: { token: string | null }) => void) => {
+					void api
+						.ensureFreshToken()
+						.then((token) => cb({ token }))
+						.catch(() => cb({ token: api.getToken() }));
+				},
 				// Polling only: the edge nginx serves confirm.gstar1959.com over HTTP/2,
 				// which strips the WebSocket Upgrade headers (illegal in h2) → the ws
 				// transport 400s. Long-polling is realtime enough and avoids the
@@ -126,9 +191,29 @@ function createSocketStore() {
 			socket.on('connect', () => {
 				connected = true;
 				for (const id of joined) socket?.emit('chat:join', id);
+				if (wasDisconnected) {
+					wasDisconnected = false;
+					for (const l of reconnectListeners) l();
+				}
 			});
 			socket.on('disconnect', () => {
 				connected = false;
+				wasDisconnected = true;
+			});
+			// The server says who it thinks we are. Anonymous while this tab
+			// holds a session means the token was spent at handshake time (a
+			// reconnect out of a frozen background window is where that
+			// happens): refresh it and re-handshake, once.
+			socket.on('hello', ({ authed }: { authed: boolean }) => {
+				if (authed) {
+					reauthTried = false;
+					return;
+				}
+				if (reauthTried || !api.getToken()) return;
+				reauthTried = true;
+				void api.ensureFreshToken().then((token) => {
+					if (token) doReauth();
+				});
 			});
 			socket.on('submission_updated', (data: SubmissionUpdate) => {
 				for (const l of listeners) l(data);
@@ -136,13 +221,28 @@ function createSocketStore() {
 			socket.on('reminder_due', (data: ReminderDue) => {
 				for (const l of reminderListeners) l(data);
 			});
+			socket.on('order_lock_broken', (data: OrderLockBroken) => {
+				for (const l of lockBrokenListeners) l(data);
+			});
+			socket.on('order_assigned', (data: AssignEvent) => {
+				for (const l of assignedListeners) l(data);
+			});
+			socket.on('order_unassigned', (data: AssignEvent) => {
+				for (const l of unassignedListeners) l(data);
+			});
+			socket.on('order_nudge', (data: NudgeEvent) => {
+				for (const l of nudgeListeners) l(data);
+			});
+			socket.on('team_updated', () => {
+				for (const l of teamListeners) l();
+			});
 			socket.on('chat:message', (data: ChatEvent) => {
 				for (const l of chatListeners) l(data);
 			});
 			socket.on('chat:edited', (data: ChatEvent) => {
 				for (const l of chatEditListeners) l(data);
 			});
-			socket.on('chat:deleted', (data: { id: string }) => {
+			socket.on('chat:deleted', (data: { id: string; gone?: boolean }) => {
 				for (const l of chatDeleteListeners) l(data);
 			});
 			socket.on('chat:unread', (data: ChatUnread) => {
@@ -181,9 +281,20 @@ function createSocketStore() {
 		 * in that user's room until the tab closed.
 		 */
 		reauth() {
-			if (!socket) return;
-			socket.disconnect();
-			socket.connect();
+			doReauth();
+		},
+
+		/**
+		 * The connection came back after a gap.
+		 *
+		 * Anything holding a live list has to re-read it here: this transport
+		 * drops on every frozen background window and every tunnel on the road,
+		 * and nothing it missed is ever re-sent. A chat that only listens looks
+		 * dead until it is closed and opened again.
+		 */
+		onReconnect(listener: () => void) {
+			reconnectListeners.add(listener);
+			return () => reconnectListeners.delete(listener);
 		},
 
 		onSubmissionUpdated(listener: Listener) {
@@ -194,6 +305,36 @@ function createSocketStore() {
 		onReminderDue(listener: ReminderListener) {
 			reminderListeners.add(listener);
 			return () => reminderListeners.delete(listener);
+		},
+
+		/** An admin released an order this user was holding. */
+		onLockBroken(listener: LockBrokenListener) {
+			lockBrokenListeners.add(listener);
+			return () => lockBrokenListeners.delete(listener);
+		},
+
+		/** An order was given to me (by the turn, a colleague, or a take-back). */
+		onAssigned(listener: AssignListener) {
+			assignedListeners.add(listener);
+			return () => assignedListeners.delete(listener);
+		},
+
+		/** An order given to me has waited untouched (the one nudge per assignment). */
+		onNudge(listener: NudgeListener) {
+			nudgeListeners.add(listener);
+			return () => nudgeListeners.delete(listener);
+		},
+
+		/** An order I held was taken or handed on by someone else. */
+		onUnassigned(listener: AssignListener) {
+			unassignedListeners.add(listener);
+			return () => unassignedListeners.delete(listener);
+		},
+
+		/** Someone came on, or paused: the faces' dots are stale. */
+		onTeamChange(listener: () => void) {
+			teamListeners.add(listener);
+			return () => teamListeners.delete(listener);
 		},
 
 		/**

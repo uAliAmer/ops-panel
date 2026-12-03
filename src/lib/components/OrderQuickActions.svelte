@@ -1,28 +1,21 @@
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
-	import { Check, X, CircleX, Loader2, Bike } from '@lucide/svelte';
+	import { uiSound } from '$lib/utils/uiSound.svelte';
+	import { onDestroy } from 'svelte';
+	import { Check, Bike } from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import { api, type Order } from '$lib/api';
 	import { haptic } from '$lib/utils/haptic';
 	import { cn } from '$lib/utils';
-	import {
-		Dialog,
-		DialogContent,
-		DialogHeader,
-		DialogTitle,
-		DialogFooter
-	} from '$lib/components/ui/dialog';
-	import { Button } from '$lib/components/ui/button';
-	import { Textarea } from '$lib/components/ui/textarea';
 
 	type Props = {
 		order: Order;
-		/** movedTo names the tab the order ends up in after the action. */
-		onDone: (movedTo?: 'approved' | 'history') => void;
-		/** Jump the list to a tab (used by the toast's "عرض" action). */
-		onGoTo?: (tab: 'approved' | 'history') => void;
+		/** movedTo names the tab the order ends up in after the action; the order
+		 *  rides along so the parent can follow it there and open it. */
+		onDone: (movedTo?: 'approved' | 'history', moved?: Order) => void;
+		/** The approve landed — the card shows it before the list moves on. */
+		onApproved?: () => void;
 	};
-	let { order, onDone, onGoTo }: Props = $props();
+	let { order, onDone, onApproved }: Props = $props();
 
 	let submitting = $state(false);
 
@@ -71,11 +64,6 @@
 		}
 	}
 
-	// Reject dialog state
-	let rejectModalOpen = $state(false);
-	let rejectReason = $state('');
-	let rejectInputEl = $state<HTMLTextAreaElement | null>(null);
-
 	function armApprove() {
 		approveArmed = true;
 		haptic(15);
@@ -107,11 +95,15 @@
 		const t = toast.loading('جاري الموافقة…');
 		try {
 			await api.approve(order.id);
-			toast.success('تمت الموافقة', {
-				id: t,
-				action: { label: 'عرض', onClick: () => onGoTo?.('approved') }
-			});
-			onDone('approved');
+			uiSound.cue('success');
+			// No «عرض» action any more: the list follows the order to «للتجهيز»
+			// and opens it, so the toast would be pointing at where we already are.
+			toast.success('تمت الموافقة — التالي: التجهيز', { id: t });
+			// A beat for the card to confirm itself before the list moves on and
+			// opens the order. The approve is instant, and a card that simply
+			// vanishes under the finger reads as a mis-tap, not a success.
+			onApproved?.();
+			setTimeout(() => onDone('approved', order), 460);
 		} catch (err) {
 			toast.error((err as Error).message, { id: t });
 		} finally {
@@ -119,44 +111,12 @@
 		}
 	}
 
-	function openRejectDialog(e: MouseEvent) {
-		e.stopPropagation();
-		disarm();
-		haptic(12);
-		rejectReason = '';
-		rejectModalOpen = true;
-		tick().then(() => {
-			rejectInputEl?.focus();
-		});
-	}
-
-	async function confirmReject() {
-		const reason = rejectReason.trim();
-		if (!reason) {
-			toast.error('يرجى كتابة سبب الرفض (إجباري)');
-			rejectInputEl?.focus();
-			return;
-		}
-		haptic([30, 50, 30]);
-		submitting = true;
-		const t = toast.loading('جاري الرفض…');
-		try {
-			await api.reject(order.id, reason);
-			toast.success('تم الرفض — انتقل الطلب إلى «سابقة»', {
-				id: t,
-				action: { label: 'عرض', onClick: () => onGoTo?.('history') }
-			});
-			rejectModalOpen = false;
-			onDone('history');
-		} catch (err) {
-			toast.error((err as Error).message, { id: t });
-		} finally {
-			submitting = false;
-		}
-	}
 </script>
 
-<!-- Quick action buttons on the card -->
+<!-- Quick action buttons on the card. Approve only (and «خرج للتوصيل» for an
+     own-driver order): reject asks for a reason and lives on the order page
+     since the slim card (2026-11-20) — CLAUDE.md keeps what rejects off a row
+     that appears under the cursor. -->
 <div
 	class="flex items-center gap-1.5"
 	role="group"
@@ -169,10 +129,10 @@
 			type="button"
 			aria-label={outArmed ? 'تأكيد الخروج للتوصيل' : 'خرج للتوصيل'}
 			class={cn(
-				'apple-press inline-flex h-10 items-center justify-center gap-1 rounded-full px-3 text-xs font-bold transition-all duration-150',
+				'glass inline-flex h-9 items-center justify-center gap-1 rounded-full px-3 text-xs font-semibold',
 				outArmed
-					? 'bg-sky-600 text-white shadow-sm'
-					: 'bg-sky-500/15 text-sky-700 hover:bg-sky-500/25 active:bg-sky-500/35 dark:text-sky-300',
+					? 'glass-tint bg-sky-600 text-white'
+					: 'bg-sky-500/10 text-sky-700 dark:text-sky-300',
 				submitting && 'opacity-50'
 			)}
 			onclick={quickOut}
@@ -186,104 +146,17 @@
 		type="button"
 		aria-label={approveArmed ? 'تأكيد الموافقة' : 'موافقة سريعة'}
 		class={cn(
-			'apple-press inline-flex h-10 items-center justify-center rounded-full transition-all duration-150',
+			'glass inline-flex h-9 items-center justify-center rounded-full',
 			approveArmed
-				? 'gap-1 bg-emerald-600 px-3 text-xs font-bold text-white shadow-sm'
-				: 'w-10 bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 active:bg-emerald-500/35',
+				? 'glass-tint gap-1 bg-emerald-600 px-3 text-xs font-semibold text-white'
+				: 'w-9 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
 			submitting && 'opacity-50'
 		)}
 		onclick={quickApprove}
 		disabled={submitting}
 	>
-		<Check class="size-5" />
+		<Check class="size-[18px]" strokeWidth={2.25} />
 		{#if approveArmed}تأكيد؟{/if}
-	</button>
-	<button
-		type="button"
-		aria-label="رفض الطلب"
-		class={cn(
-			'apple-press inline-flex h-10 w-10 items-center justify-center rounded-full bg-rose-500/15 text-rose-600 transition-all duration-150 hover:bg-rose-500/25 active:bg-rose-500/35',
-			submitting && 'opacity-50'
-		)}
-		onclick={openRejectDialog}
-		disabled={submitting}
-	>
-		<X class="size-5" />
 	</button>
 	{/if}
 </div>
-
-<!-- Card Reject Modal -->
-<Dialog bind:open={rejectModalOpen}>
-	<DialogContent
-		class="max-w-sm gap-4 rounded-3xl border border-border/60 bg-background/95 p-5 shadow-2xl backdrop-blur-2xl"
-		onclick={(e) => e.stopPropagation()}
-	>
-		<DialogHeader>
-			<DialogTitle class="text-center text-lg font-bold text-rose-600 dark:text-rose-400">
-				رفض الطلب
-			</DialogTitle>
-		</DialogHeader>
-
-		<div class="space-y-3">
-			<div class="flex items-center justify-between">
-				<span class="text-xs font-bold text-foreground">سبب الرفض <span class="text-rose-500">* (إجباري)</span></span>
-				<span class="text-[11px] text-muted-foreground">اختر سبباً أو اكتب</span>
-			</div>
-
-			<!-- Quick reason tags -->
-			<div class="flex flex-wrap gap-1.5">
-				{#each ['طلب إلغاء من الزبون', 'مكرر', 'الرقم مغلق / لا يرد', 'تغيير بالطلب', 'نفذ المخزون', 'خارج التغطية'] as r}
-					<button
-						type="button"
-						class="apple-press rounded-full border border-rose-500/30 bg-muted/60 px-2.5 py-1 text-[11px] font-bold text-rose-700 shadow-xs hover:bg-rose-500/20 active:scale-95 transition-all dark:text-rose-300"
-						onclick={() => {
-							rejectReason = r;
-							rejectInputEl?.focus();
-						}}
-					>
-						{r}
-					</button>
-				{/each}
-			</div>
-
-			<Textarea
-				bind:ref={rejectInputEl}
-				bind:value={rejectReason}
-				placeholder="اكتب سبب الرفض هنا…"
-				rows={3}
-				class="rounded-xl border-rose-500/30 bg-background/90 text-sm focus:border-rose-500 focus:ring-rose-500/30"
-				onkeydown={(e) => {
-					if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-						e.preventDefault();
-						void confirmReject();
-					}
-				}}
-			/>
-		</div>
-
-		<DialogFooter class="grid grid-cols-2 gap-2">
-			<Button
-				type="button"
-				variant="outline"
-				class="h-11 rounded-xl text-sm font-bold"
-				onclick={() => (rejectModalOpen = false)}
-				disabled={submitting}
-			>
-				إلغاء
-			</Button>
-			<Button
-				type="button"
-				class="apple-press h-11 rounded-xl border border-rose-400/30 bg-rose-600 text-sm font-bold text-white shadow-[0_4px_16px_rgba(225,29,72,0.35)] ring-1 ring-white/25 ring-inset hover:bg-rose-500 active:bg-rose-700 disabled:opacity-50"
-				onclick={confirmReject}
-				disabled={submitting || !rejectReason.trim()}
-			>
-				{#if submitting}
-					<Loader2 class="size-4 animate-spin" /> جاري الرفض…
-				{:else}
-					<CircleX class="size-4" /> تأكيد الرفض
-				{/if}
-			</Button>
-		</DialogFooter>
-	</DialogContent>
-</Dialog>

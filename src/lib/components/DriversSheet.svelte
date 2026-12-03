@@ -1,7 +1,8 @@
 <script lang="ts">
+	import { cn } from '$lib/utils';
 	import { Dialog, DialogContent } from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
-	import { X, ArrowRight, Check, Loader2, Bike, Phone, Wallet, Receipt, ExternalLink, BellRing } from '@lucide/svelte';
+	import { X, ArrowRight, Check, Loader2, Bike, Phone, Wallet, Receipt, ExternalLink, BellRing, Plus, Pencil, ChevronDown, RotateCcw } from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
 	import { api, type LocalDriver, type DriverLedger, type DriverLedgerOrder } from '$lib/api';
 	import { haptic } from '$lib/utils/haptic';
@@ -9,6 +10,7 @@
 	import { driverAvatar } from '$lib/utils/driverAvatar';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
+	import DriverFormDialog from './DriverFormDialog.svelte';
 
 	type Props = { open: boolean; onChanged?: () => void };
 	let { open = $bindable(), onChanged }: Props = $props();
@@ -39,7 +41,64 @@
 	});
 
 	let drivers = $state<LocalDriver[]>([]);
+	// Retired drivers, kept apart so one can be brought back.
+	let retired = $state<LocalDriver[]>([]);
+	let showRetired = $state(false);
+	let restoringId = $state<string | null>(null);
 	let loading = $state(false);
+
+	// The directory is managed here too, not only from the packing picker.
+	let formOpen = $state(false);
+	let editing = $state<LocalDriver | null>(null);
+	function openAdd() {
+		editing = null;
+		formOpen = true;
+	}
+	function openEdit(d: LocalDriver) {
+		editing = d;
+		formOpen = true;
+	}
+	function onDriverSaved(d: LocalDriver) {
+		if (drivers.some((x) => x.id === d.id)) {
+			drivers = drivers.map((x) => (x.id === d.id ? { ...x, ...d } : x));
+		} else {
+			// Added, or an old name+phone the server brought back.
+			retired = retired.filter((x) => x.id !== d.id);
+			drivers = [...drivers, d];
+		}
+		if (ledger && ledger.driver.id === d.id) {
+			ledger = { ...ledger, driver: { ...ledger.driver, name: d.name, phone: d.phone } };
+		}
+		onChanged?.();
+	}
+	function onDriverRetired(id: string) {
+		const d = drivers.find((x) => x.id === id);
+		drivers = drivers.filter((x) => x.id !== id);
+		if (d) retired = [...retired, { ...d, active: false }];
+		if (ledger && ledger.driver.id === id) ledger = null;
+		onChanged?.();
+	}
+	async function restore(d: LocalDriver) {
+		if (restoringId) return;
+		restoringId = d.id;
+		try {
+			const res = await api.restoreLocalDriver(d.id);
+			if (res.success && res.data) {
+				haptic(12);
+				toast.success(`أُعيد ${d.name} إلى القائمة`);
+				retired = retired.filter((x) => x.id !== d.id);
+				drivers = [...drivers, res.data];
+				if (!retired.length) showRetired = false;
+				onChanged?.();
+			} else {
+				toast.error(res.error ?? 'تعذّرت الإعادة');
+			}
+		} catch (err) {
+			toast.error((err as Error).message);
+		} finally {
+			restoringId = null;
+		}
+	}
 	// When set, we're viewing one driver's ledger instead of the list.
 	let ledger = $state<DriverLedger | null>(null);
 	let ledgerLoading = $state(false);
@@ -87,10 +146,15 @@
 	async function loadDrivers() {
 		loading = true;
 		try {
-			const res = await api.listLocalDrivers();
+			const res = await api.listLocalDrivers(true);
 			if (res.success) {
+				const all = res.data ?? [];
 				// Debt first — the drivers who owe money float to the top.
-				drivers = (res.data ?? []).slice().sort((a, b) => (b.outstanding ?? 0) - (a.outstanding ?? 0));
+				// …then whoever has orders stuck in the car, money or not.
+				drivers = all
+					.filter((d) => d.active)
+					.sort((a, b) => (b.outstanding ?? 0) - (a.outstanding ?? 0) || (b.stale ?? 0) - (a.stale ?? 0) || (b.inCar ?? 0) - (a.inCar ?? 0));
+				retired = all.filter((d) => !d.active);
 			}
 		} catch (err) {
 			toast.error((err as Error).message);
@@ -226,13 +290,20 @@
 						{ledger ? ledger.driver.name : 'حسابات المندوبين'}
 					</h2>
 					<p class="text-muted-foreground truncate text-xs">
-						{ledger ? 'الطلبات غير المُسوّاة' : 'الديون والتسوية'}
+						{ledger ? 'الطلبات غير المُسوّاة' : 'الديون والتسوية وإدارة المندوبين'}
 					</p>
 				</div>
 			</div>
-			<Button variant="ghost" size="icon" class="shrink-0" onclick={() => (open = false)} aria-label="إغلاق">
-				<X class="size-5" />
-			</Button>
+			<div class="flex shrink-0 items-center gap-1">
+				{#if !ledger && !ledgerLoading}
+					<Button variant="outline" size="sm" class="gap-1.5 font-bold" onclick={openAdd}>
+						<Plus class="size-4" /> مندوب جديد
+					</Button>
+				{/if}
+				<Button variant="ghost" size="icon" class="shrink-0" onclick={() => (open = false)} aria-label="إغلاق">
+					<X class="size-5" />
+				</Button>
+			</div>
 		</div>
 
 		<div class="flex-1 overflow-y-auto p-4">
@@ -255,6 +326,19 @@
 									</a>
 								{/if}
 							</div>
+							<button
+								type="button"
+								class="apple-press text-muted-foreground hover:text-foreground flex size-10 shrink-0 items-center justify-center rounded-xl border"
+								aria-label="تعديل {ledger.driver.name}"
+								title="تعديل المندوب"
+								onclick={() => {
+									const id = ledger?.driver.id;
+									const d = drivers.find((x) => x.id === id);
+									if (d) openEdit({ ...d, outstanding: ledger?.outstanding ?? d.outstanding });
+								}}
+							>
+								<Pencil class="size-4" />
+							</button>
 						</div>
 
 						<div class="grid grid-cols-2 gap-2">
@@ -402,14 +486,20 @@
 					<div class="text-muted-foreground flex items-center justify-center gap-2 py-20 text-sm">
 						<Loader2 class="size-5 animate-spin" /> جاري التحميل…
 					</div>
-				{:else if drivers.length === 0}
-					<div class="text-muted-foreground flex flex-col items-center gap-2 py-20 text-center">
+				{:else if drivers.length === 0 && retired.length === 0}
+					<div class="text-muted-foreground flex flex-col items-center gap-3 py-20 text-center">
 						<Bike class="size-12 opacity-30" />
 						<p class="text-sm">لا يوجد مندوبون</p>
+						<Button class="gap-1.5 font-bold" onclick={openAdd}>
+							<Plus class="size-4" /> إضافة مندوب
+						</Button>
 					</div>
 				{:else}
 					<!-- ================= Driver list ================= -->
 					<div class="space-y-2">
+						{#if drivers.length === 0}
+							<p class="text-muted-foreground py-8 text-center text-sm">لا يوجد مندوبون فعّالون</p>
+						{/if}
 						{#each drivers as d (d.id)}
 							<div class="border-border bg-card flex items-center gap-2 rounded-xl border-2 p-2.5">
 							<button
@@ -424,13 +514,23 @@
 										<div class="text-muted-foreground truncate text-xs tabular-nums" dir="ltr">{d.phone}</div>
 									{/if}
 								</div>
-								{#if d.outstanding}
-									<span class="shrink-0 rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-bold text-amber-700 tabular-nums dark:text-amber-400">
-										{iqd(d.outstanding)} د.ع
-									</span>
-								{:else}
-									<span class="text-muted-foreground shrink-0 text-[11px] font-semibold">صفر</span>
-								{/if}
+								<!-- Money and orders both: an order that owes nothing (fee-only,
+								     prepaid) still has to be marked delivered, and «صفر» alone
+								     hid it — see LOCAL_STALE_DAYS in the backend's _shared. -->
+								<span class="flex shrink-0 flex-col items-end gap-0.5">
+									{#if d.outstanding}
+										<span class="rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-bold text-amber-700 tabular-nums dark:text-amber-400">
+											{iqd(d.outstanding)} د.ع
+										</span>
+									{:else}
+										<span class="text-muted-foreground text-[11px] font-semibold">صفر</span>
+									{/if}
+									{#if d.inCar}
+										<span class={cn('text-[10px] font-semibold tabular-nums', d.stale ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground')}>
+											{d.inCar} {d.inCar === 1 ? 'طلب' : 'طلبات'} في الطريق{d.stale ? ` · ${d.stale} منذ أيام` : ''}
+										</span>
+									{/if}
+								</span>
 							</button>
 							{#if d.phone}
 								<!-- Calling a driver in is its own errand, so it lives beside the
@@ -446,8 +546,52 @@
 									<BellRing class="size-4" />
 								</button>
 							{/if}
+							<button
+								type="button"
+								class="apple-press text-muted-foreground hover:text-foreground flex size-10 shrink-0 items-center justify-center rounded-xl border"
+								aria-label="تعديل {d.name}"
+								title="تعديل المندوب"
+								onclick={() => openEdit(d)}
+							>
+								<Pencil class="size-4" />
+							</button>
 							</div>
 						{/each}
+
+						{#if retired.length}
+							<!-- Retired drivers: out of every picker, one tap from coming back. -->
+							<button
+								type="button"
+								class="text-muted-foreground hover:text-foreground flex w-full items-center justify-center gap-1.5 pt-3 text-xs font-bold"
+								aria-expanded={showRetired}
+								onclick={() => (showRetired = !showRetired)}
+							>
+								المندوبون المحذوفون ({retired.length})
+								<ChevronDown class={`size-3.5 transition-transform ${showRetired ? 'rotate-180' : ''}`} />
+							</button>
+							{#if showRetired}
+								{#each retired as d (d.id)}
+									<div class="flex items-center gap-3 rounded-xl border border-dashed p-2.5 opacity-80">
+										<img src={driverAvatar(d.name, d.id)} alt="" class="bg-muted size-10 shrink-0 rounded-full grayscale" />
+										<div class="min-w-0 flex-1">
+											<div class="truncate text-sm font-bold">{d.name}</div>
+											{#if d.phone}
+												<div class="text-muted-foreground truncate text-xs tabular-nums" dir="ltr">{d.phone}</div>
+											{/if}
+										</div>
+										<Button
+											variant="outline"
+											size="sm"
+											class="shrink-0 gap-1.5 font-bold"
+											disabled={restoringId === d.id}
+											onclick={() => void restore(d)}
+										>
+											<RotateCcw class="size-3.5" /> {restoringId === d.id ? '…' : 'إعادة'}
+										</Button>
+									</div>
+								{/each}
+							{/if}
+						{/if}
 					</div>
 				{/if}
 			</div>
@@ -477,3 +621,5 @@
 		{/if}
 	</DialogContent>
 </Dialog>
+
+<DriverFormDialog bind:open={formOpen} driver={editing} onSaved={onDriverSaved} onRetired={onDriverRetired} />

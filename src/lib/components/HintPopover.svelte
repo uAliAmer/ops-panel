@@ -5,6 +5,12 @@
 	// It replaces a toast, which was wrong twice over — it appeared in the corner,
 	// nowhere near the button being described, and it left on a timer whether or
 	// not anyone had read it. This one has no timer.
+	//
+	// «فهمت» ends it for good. It used to close it for this time only, with a
+	// small «لا تظهرها مجدداً» beside it for good — and since everybody presses
+	// the big button, the packing sheet's driver-notify hint came back on every
+	// order. An answered hint has been read. The ten tries (utils/hint) are for
+	// the appearances nobody answered: the panel closed under it.
 	import { onDestroy } from 'svelte';
 	import { Lightbulb } from '@lucide/svelte';
 	import { hintAvailable, consumeHint, retireHint } from '$lib/utils/hint';
@@ -35,6 +41,20 @@
 	function portal(node: HTMLElement) {
 		document.body.appendChild(node);
 		return { destroy: () => node.remove() };
+	}
+
+	// On <body> it is also outside any open Sheet or Dialog, and a modal one
+	// fights that three ways. It sets `pointer-events: none` on <body>, which the
+	// card inherits — the buttons drew but took no clicks (the packing sheet's
+	// driver-notify hint). Its pointerdown listener on the document reads a press
+	// here as a click outside and closes the sheet; stopping the event before it
+	// bubbles there is how bits-ui is told someone else handled it. And its focus
+	// trap would yank focus back on every press, so the press does not take it.
+	function holdPress(e: PointerEvent) {
+		e.stopPropagation();
+	}
+	function keepFocus(e: MouseEvent) {
+		e.preventDefault();
 	}
 
 	const GAP = 10;
@@ -80,10 +100,6 @@
 
 	function gotIt() {
 		haptic(8);
-		shown = false;
-	}
-	function never() {
-		haptic(12);
 		retireHint(key);
 		shown = false;
 	}
@@ -96,9 +112,12 @@
 		use:portal
 		bind:this={card}
 		dir="rtl"
-		style="position: fixed; top: {pos.top}px; left: {pos.left}px;"
-		class="z-[400] w-[19rem] max-w-[calc(100vw-1rem)] rounded-2xl border border-amber-500/40 bg-amber-50 p-3 shadow-[0_18px_50px_rgb(0_0_0/0.3)] dark:bg-amber-950/95"
+		style="position: fixed; top: {pos.top}px; left: {pos.left}px; pointer-events: auto;"
+		onpointerdown={holdPress}
+		onmousedown={keepFocus}
+		class="z-[400] w-max max-w-[min(22rem,calc(100vw-1rem))] rounded-2xl border border-amber-500/40 bg-amber-50 px-3 py-2.5 shadow-[0_10px_30px_rgb(0_0_0/0.22)] dark:bg-amber-950/95"
 		role="dialog"
+		tabindex="-1"
 		aria-live="polite"
 	>
 		<!-- The arrow: a rotated square straddling the card's edge. -->
@@ -109,27 +128,18 @@
 			style="left: {pos.arrow - 6}px; {pos.above ? 'bottom: -6px;' : 'top: -6px;'}"
 		></span>
 
-		<div class="flex items-start gap-2">
-			<Lightbulb class="mt-0.5 size-5 shrink-0 text-amber-600 dark:text-amber-400" />
-			<p class="text-sm font-bold leading-relaxed text-amber-900 dark:text-amber-100">
+		<!-- One short line and one button: a tip, not a dialog. -->
+		<div class="flex items-center gap-2.5">
+			<Lightbulb class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+			<p class="flex-1 text-[13px] font-semibold leading-snug text-amber-900 dark:text-amber-100">
 				{text}
 			</p>
-		</div>
-
-		<div class="mt-3 flex items-center gap-2">
 			<button
 				type="button"
-				class="apple-press h-9 flex-1 rounded-xl bg-amber-600 text-sm font-black text-white"
+				class="apple-press h-7 shrink-0 rounded-lg bg-amber-600 px-3 text-xs font-bold text-white"
 				onclick={gotIt}
 			>
 				فهمت
-			</button>
-			<button
-				type="button"
-				class="apple-press h-9 rounded-xl px-3 text-xs font-bold text-amber-800 underline underline-offset-4 dark:text-amber-200"
-				onclick={never}
-			>
-				لا تظهرها مجدداً
 			</button>
 		</div>
 	</div>

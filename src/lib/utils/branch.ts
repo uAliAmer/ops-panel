@@ -14,10 +14,8 @@
 type BranchStyle = {
 	/** What the operator reads. The ERP's shorthand is not always a full name. */
 	label: string;
-	/** Border + background + text, tuned for light and dark. */
-	chip: string;
-	/** Solid pill for the suggestion line, where it must carry the sentence. */
-	pill: string;
+	/** Warehouse mark shared by each item and the shipping suggestion. */
+	dash: string;
 	/** Display rank, low first. Branches nobody ships from sort to the end. */
 	order: number;
 };
@@ -26,29 +24,25 @@ const BRANCHES: Record<string, BranchStyle> = {
 	// بابلون ships first by preference, so it leads the suggestion and the chips.
 	'بابلون': {
 		label: 'مستودع بابلون',
-		chip: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
-		pill: 'bg-sky-600 text-white dark:bg-sky-500',
+		dash: 'bg-sky-600 dark:bg-sky-500',
 		order: 0
 	},
 	'مستودع رئيسي': {
 		label: 'المستودع الرئيسي',
-		chip: 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300',
-		pill: 'bg-violet-600 text-white dark:bg-violet-500',
+		dash: 'bg-violet-600 dark:bg-violet-500',
 		order: 1
 	},
 	// Holding site, never a dispatch point — so it reads last on every line.
 	'كمب ساره': {
 		label: 'كمب ساره',
-		chip: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
-		pill: 'bg-amber-600 text-white dark:bg-amber-500',
+		dash: 'bg-amber-600 dark:bg-amber-500',
 		order: 9
 	}
 };
 
 const FALLBACK: BranchStyle = {
 	label: '',
-	chip: 'border-muted-foreground/30 text-muted-foreground',
-	pill: 'bg-muted-foreground text-background',
+	dash: 'bg-muted-foreground/70',
 	order: 5
 };
 

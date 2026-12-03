@@ -15,6 +15,7 @@ declare global {
 		readonly VITE_OPS_APP_BASE?: string;
 		readonly VITE_PORTAL_URL?: string;
 		readonly VITE_IMAGE_CDN?: string;
+		readonly VITE_ERP_ORIGIN?: string;
 		readonly VITE_CANONICAL_HOST?: string;
 		readonly VITE_DEMO?: string;
 	}

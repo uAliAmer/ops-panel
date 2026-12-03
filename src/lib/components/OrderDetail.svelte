@@ -1,11 +1,17 @@
 <script lang="ts">
+	import { uiSound } from '$lib/utils/uiSound.svelte';
 	import { onMount, onDestroy, tick } from 'svelte';
+	import { slide, fly } from 'svelte/transition';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
 	import { DEMO } from '$lib/config';
 	import { orderSlug } from '$lib/utils/orderSlug';
 	import { useRefresh } from '$lib/utils/refresh.svelte';
 	import { Toaster } from '$lib/components/ui/sonner';
+	import OrderProgressRail from '$lib/components/OrderProgressRail.svelte';
+	import HolderLine from '$lib/components/HolderLine.svelte';
+	import { canLinkManualInvoice, SYSTEM_INVOICE_LIVE } from '$lib/utils/erpInvoiceUrl';
+	import StockPills from './StockPills.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
 	import { Textarea } from '$lib/components/ui/textarea';
@@ -19,6 +25,7 @@
 		Store,
 		User,
 		MapPin,
+		Pin,
 		CircleDollarSign,
 		Package,
 		FileText,
@@ -37,6 +44,8 @@
 		Gift,
 		Tag,
 		Box,
+		PackageOpen,
+		Plus,
 		Truck,
 		Wallet,
 		ChevronRight,
@@ -48,9 +57,12 @@
 		Trash2,
 		Warehouse,
 		ArrowDown,
-		ScanLine
+		ScanLine,
+		Lock,
+		LockOpen
 	} from '@lucide/svelte';
 	import { toast } from 'svelte-sonner';
+	import { toastClearance } from '$lib/utils/toastClearance';
 	import {
 		Dialog,
 		DialogContent,
@@ -64,6 +76,7 @@
 	import LoginScreen from '$lib/components/LoginScreen.svelte';
 	import AnimatedNumber from '$lib/components/AnimatedNumber.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
+	import { invoicePoint } from '$lib/stores/invoicePoint.svelte';
 	import {
 		api,
 		pathPrefix,
@@ -73,10 +86,13 @@
 		type CityOrRegion,
 		type ErpStockItem,
 		type ErpStockSuggestion,
+		type ErpCheck,
 		type CustomerHistoryResponse,
-		type Reminder
+		type Reminder,
+		type LocalDriver
 	} from '$lib/api';
-	import { MessageSquarePlus, UserCheck, UserX, History, Pencil, Bell } from '@lucide/svelte';
+	import { MessageSquarePlus, UserCheck, UserX, History, Pencil, Bell, Camera } from '@lucide/svelte';
+	import { lockedByOther, lockedByMe, lockHides, lockAge, LOCK_FILLER } from '$lib/utils/lock';
 	import ReminderComposer from '$lib/components/ReminderComposer.svelte';
 	import ReminderRow from '$lib/components/ReminderRow.svelte';
 	import { orderLabel } from '$lib/utils/orderSlug';
@@ -85,6 +101,9 @@
 	import { resolveImage } from '$lib/utils/image';
 	import ImageViewer from '$lib/components/ImageViewer.svelte';
 	import StickerScanner from '$lib/components/StickerScanner.svelte';
+	import PackPhotoPicker from '$lib/components/PackPhotoPicker.svelte';
+	import DriverPicker from '$lib/components/DriverPicker.svelte';
+	import { driverFeeFor, loadDeliveryFees } from '$lib/stores/delivery.svelte';
 	import WhatsAppIcon from '$lib/components/WhatsAppIcon.svelte';
 
 	let viewerSrc = $state<string | null>(null);
@@ -105,7 +124,6 @@
 	import { driverAvatar } from '$lib/utils/driverAvatar';
 	import { isVagueRegion } from '$lib/utils/region';
 	import { branchStyle, sortByBranch } from '$lib/utils/branch';
-	import { erpAlertLabel } from '$lib/utils/erpAlert';
 	import { copyText, haptic } from '$lib/utils/haptic';
 	import { cn } from '$lib/utils';
 
@@ -129,6 +147,14 @@
 	// Toast "عرض" action: in the desktop pane the parent switches tabs; in page
 	// mode (mobile) persist the tab choice and navigate back to the list.
 	function jumpTo(tab: ListTab) {
+		markListTab(tab);
+		if (!onGoToTab) void goto(`${base}/`);
+	}
+
+	// Point the list at a tab without leaving the order: the desktop pane's
+	// parent switches immediately, and page mode leaves the choice where the
+	// list reads it on mount, so a later back lands on the right tab.
+	function markListTab(tab: ListTab) {
 		if (onGoToTab) {
 			onGoToTab(tab);
 			return;
@@ -138,7 +164,6 @@
 		} catch {
 			/* ignore */
 		}
-		void goto(`${base}/`);
 	}
 
 	// Which tab a status lands in — mirrors the list's tabForStatus.
@@ -175,6 +200,20 @@
 
 	let editOpen = $state(false);
 	let packOpen = $state(false);
+
+	// Approve keeps the order open, so the change has to be visible where it
+	// happened rather than on a screen the operator gets sent to: the status badge
+	// pops to its new label, the action dock rises carrying the buttons that
+	// replaced موافقة, and تجهيز beats a few times. The swap lands under the
+	// operator's own cursor — without it an instant approve reads as nothing
+	// having happened at all.
+	let justApproved = $state(false);
+	let justApprovedTimer: ReturnType<typeof setTimeout> | null = null;
+	function flashNextStep() {
+		justApproved = true;
+		if (justApprovedTimer) clearTimeout(justApprovedTimer);
+		justApprovedTimer = setTimeout(() => (justApproved = false), 2800);
+	}
 
 	// Operator note dialog
 	let noteOpen = $state(false);
@@ -363,10 +402,21 @@
 		}
 	}
 
+	// A region with no Alwaseet id — typed by hand before the pickers were
+	// strict, or a storefront order Genelog could not match. The carrier takes
+	// ids only, so the server refuses to send it (services/places.js); said
+	// here, at review, rather than at the end of packing.
+	const regionUnlisted = $derived(
+		Boolean(order) &&
+			!order?.regionId &&
+			!order?.shipment?.trackingNumber &&
+			!['REJECTED', 'CANCELLED', 'SUCCESS'].includes(order?.status ?? '')
+	);
+
 	// Only worth flagging while the order can still be fixed — once it is at the
 	// carrier the region is already baked into the shipment.
 	const vagueRegion = $derived(
-		isVagueRegion(order?.regionName) && !order?.shipment?.trackingNumber
+		isVagueRegion(order?.regionName) && !order?.shipment?.trackingNumber && !regionUnlisted
 	);
 
 	const contactNumbers = $derived(
@@ -596,7 +646,18 @@
 			localBusy = false;
 		}
 	}
-	const canRelink = $derived(printerless && isStickerOrder && hasTracking);
+	// A replacement label is ONE action per branch type. Printerless: «ملصق بديل»,
+	// on a sticker order or a printed one (they have no printer to re-print it),
+	// which retires the old carrier order before binding the new sticker. Printer
+	// branches: «انشاء وصل جديد مكرر» below. Showing both to a printerless
+	// operator offered a second, worse way to do the same thing — one that left
+	// the old order live.
+	const canRelink = $derived(
+		printerless &&
+			hasTracking &&
+			auth.user?.role !== 'VIEWER' &&
+			(isStickerOrder || order?.shipment?.carrierMethod === 'OFFICIAL')
+	);
 	let relinkOpen = $state(false);
 	let relinkId = $state('');
 	let relinking = $state(false);
@@ -695,9 +756,194 @@
 		}
 	}
 
+	// Send again as a new Alwaseet order. Once the carrier order is deleted the
+	// old number is gone for good — its receipt cannot be fetched and «تجهيز»
+	// stays hidden while a tracking number exists — so this is the only way the
+	// order leaves again. Also covers a send that FAILED. Not for sticker orders
+	// (re-link instead) or our own drivers.
+	const canResend = $derived(
+		!!order &&
+			auth.user?.role !== 'VIEWER' &&
+			order.shipment?.carrierMethod !== 'LOCAL' &&
+			// A sticker order resends only onto a new sticker, which only a
+			// printerless branch scans; a printer branch re-links it instead.
+			(printerless || order.shipment?.carrierMethod !== 'APP_STICKER') &&
+			(order.status === 'FAILED' ||
+				(order.status === 'SENT_TO_CARRIER' &&
+					Boolean(order.shipment?.alwaseetOrderId) &&
+					Boolean(order.shipment?.carrierArchivedAt)))
+	);
+	// The rare case: send a second carrier order while the first is still live
+	// at Alwaseet (to be deleted there by hand later). Three confirmations,
+	// because a mis-tap here puts two drivers on one parcel.
+	// Printer branches only — a printerless one replaces the label via canRelink.
+	const canDuplicate = $derived(
+		!!order &&
+			!printerless &&
+			auth.user?.role !== 'VIEWER' &&
+			order.status === 'SENT_TO_CARRIER' &&
+			order.shipment?.carrierMethod === 'OFFICIAL' &&
+			Boolean(order.shipment?.alwaseetOrderId) &&
+			!order.shipment?.carrierArchivedAt
+	);
+	let resendOpen = $state(false);
+	let resending = $state(false);
+	let resendDuplicate = $state(false);
+	// Printerless branch: the new order is bound to a scanned preprinted sticker.
+	let resendSticker = $state('');
+	const opFirstName = $derived((auth.user?.name ?? '').trim().split(/\s+/)[0] || '');
+	const opCall = $derived(opFirstName ? `يا ${opFirstName}، ` : '');
+	// 1..3 for a duplicate; a plain resend asks once.
+	let resendStep = $state(1);
+
+	function openResend(duplicate: boolean) {
+		resendDuplicate = duplicate;
+		resendSticker = '';
+		resendStep = 1;
+		resendOpen = true;
+	}
+
+	// A beat between steps: the button has just moved, and a fast second tap
+	// must not land on whatever now sits where it was.
+	let resendStepLocked = $state(false);
+
+	function confirmResend() {
+		if (resendDuplicate && resendStep < 3) {
+			haptic(10);
+			resendStep += 1;
+			resendStepLocked = true;
+			setTimeout(() => (resendStepLocked = false), 600);
+			return;
+		}
+		haptic(15);
+		void doResend();
+	}
+
+	async function doResend() {
+		if (!order) return;
+		resending = true;
+		const t = toast.loading('جاري الإرسال إلى الوسيط…');
+		try {
+			const res = await api.resendToCarrier(order.id, resendDuplicate, printerless ? resendSticker : null);
+			if (res.success) {
+				toast.success(res.message || 'تم الإرسال برقم جديد', { id: t });
+				resendOpen = false;
+				onChanged?.();
+				await loadOrder();
+			} else {
+				toast.error(res.error ?? 'فشل الإرسال إلى الوسيط', { id: t });
+			}
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		} finally {
+			resending = false;
+		}
+	}
+
+	// Changed our mind after sending: the parcel is still on our shelf and one of
+	// our riders is going that way. The server deletes the Alwaseet order first
+	// (unless already deleted) and refuses once their driver has picked it up.
+	const canMoveToLocal = $derived(
+		!!order &&
+			auth.user?.role !== 'VIEWER' &&
+			['OFFICIAL', 'APP_STICKER'].includes(order.shipment?.carrierMethod ?? '') &&
+			(order.status === 'SENT_TO_CARRIER' || order.status === 'FAILED') &&
+			!carrierReceived
+	);
+	let toLocalOpen = $state(false);
+	let toLocalDrivers = $state<LocalDriver[]>([]);
+	let toLocalDriverId = $state<string | null>(null);
+	let toLocalFee = $state<string | number>('');
+	let movingToLocal = $state(false);
+
+	function openToLocal() {
+		toLocalDriverId = null;
+		// Starts where packing does: the delivery the order form charged, else the
+		// standing fee. Empty used to save no fee, and the driver's message then
+		// said nothing about what they keep.
+		const guess = String(driverFeeFor(order));
+		toLocalFee = guess;
+		void loadDeliveryFees().then(() => {
+			if (toLocalFee === guess) toLocalFee = String(driverFeeFor(order));
+		});
+		toLocalOpen = true;
+		api.listLocalDrivers()
+			.then((res) => {
+				if (res.success) toLocalDrivers = (res.data ?? []).filter((d) => d.active);
+			})
+			.catch(() => {});
+	}
+
+	async function doMoveToLocal() {
+		if (!order || !toLocalDriverId) return;
+		movingToLocal = true;
+		const t = toast.loading('جاري التحويل…');
+		try {
+			const raw = String(toLocalFee ?? '').trim();
+			const fee = raw === '' ? null : Number(raw) || 0;
+			const res = await api.moveToLocalDriver(order.id, toLocalDriverId, fee);
+			if (res.success) {
+				toast.success(res.message || 'تم التحويل إلى المندوب', { id: t });
+				toLocalOpen = false;
+				onChanged?.();
+				await loadOrder();
+			} else {
+				toast.error(res.error ?? 'فشل التحويل', { id: t });
+			}
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		} finally {
+			movingToLocal = false;
+		}
+	}
+
+	// And back: our driver cannot take it after all, so it goes with Alwaseet.
+	// Not once settled (the cash is counted under the driver) or delivered.
+	const canMoveToCarrier = $derived(
+		!!order &&
+			auth.user?.role !== 'VIEWER' &&
+			order.shipment?.carrierMethod === 'LOCAL' &&
+			order.status === 'SENT_TO_CARRIER' &&
+			!order.shipment?.settledAt &&
+			!['DELIVERED', 'RETURNING'].includes(order.shipment?.carrierClass ?? '')
+	);
+	let toCarrierOpen = $state(false);
+	let movingToCarrier = $state(false);
+	// Printerless branch: the parcel leaves on a scanned preprinted sticker.
+	let toCarrierSticker = $state('');
+
+	async function doMoveToCarrier() {
+		if (!order) return;
+		movingToCarrier = true;
+		const t = toast.loading('جاري الإرسال إلى الوسيط…');
+		try {
+			const res = await api.moveToCarrier(order.id, printerless ? toCarrierSticker : null);
+			if (res.success) {
+				toast.success(res.message || 'تم التحويل إلى الوسيط', { id: t });
+				toCarrierOpen = false;
+				onChanged?.();
+				await loadOrder();
+			} else {
+				toast.error(res.error ?? 'فشل التحويل', { id: t });
+			}
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		} finally {
+			movingToCarrier = false;
+		}
+	}
+
 	// Returns and replacements are one queue: both leave here as Alwaseet's
 	// single `replacement=1` flag, whatever we called them on the way in.
-	const isReturn = $derived(Boolean(order?.returnOrder || order?.replacement));
+	const isExchange = $derived(Boolean(order?.returnOrder || order?.replacement));
+	// A one-way order the carrier is bringing back (refused, unreachable) is a
+	// return from that moment. It used to need an operator to flag it as one
+	// first, and the ones nobody flagged went unwatched.
+	const carrierReturning = $derived(
+		!isLocalOrder &&
+			(Boolean(order?.shipment?.carrierReturnAt) || order?.shipment?.carrierClass === 'RETURNING')
+	);
+	const isReturn = $derived(isExchange || carrierReturning);
 	const carrierNow = $derived(order?.shipment?.alwaseetStatusName ?? null);
 	const carrierEvents = $derived(order?.shipment?.carrierEvents ?? []);
 	// An operator has closed the book on this return. Needed because Alwaseet
@@ -740,8 +986,108 @@
 	});
 
 	// Background ERP invoice job progress
-	const erpStatus = $derived(order?.erpInvoiceStatus ?? null);
 	const erpUrl = $derived(order?.erpInvoiceUrl || order?.shipment?.erpInvoiceUrl || null);
+	// SUCCESS with no link is an order with no items: the job raised nothing.
+	// Read it as no invoice, so the strip offers a hand-made link instead of
+	// «فاتورة ERP جاهزة — فتح» over nothing.
+	const erpStatus = $derived(
+		order?.erpInvoiceStatus === 'SUCCESS' && !erpUrl ? null : (order?.erpInvoiceStatus ?? null)
+	);
+
+	// An invoice raised by hand in the ERP (toggle off at packing, a failed job,
+	// another branch): the operator pastes its link here. Offered from review
+	// on — an invoice is often raised before the order is approved, and a link
+	// in place means packing raises no second one (its ERP card says so, and
+	// the server refuses to anyway). Optional. It may also REPLACE the system's own
+	// invoice — which stays in the ERP, so the strip then asks for it to be
+	// cancelled (the replaced-invoice note below) until it is. Never while the
+	// job is still running: the worker would write its own link over this one.
+	const canLinkInvoice = $derived(canLinkManualInvoice(order));
+
+	// Keep the chosen retail account visible after the invoice fixes its debtor.
+	const invoicedCustomer = $derived(
+		SYSTEM_INVOICE_LIVE.includes(erpStatus ?? '') && order?.erpCustomerId &&
+		!order.erpBilledToBranch && !order.erpCustomerRef && !order.resellerName &&
+		!['Dropship', 'Wholesale'].includes(order.storeName ?? '')
+			? order.erpCustomerName || order.erpCustomerId
+			: null
+	);
+
+	// The system invoice a hand-made link replaced, until it is cancelled.
+	const replacedInvoiceUrl = $derived(order?.erpReplacedInvoiceUrl ?? null);
+	const replacedInvoicePending = $derived(Boolean(replacedInvoiceUrl) && !order?.erpReplacedCancelledAt);
+	// Legacy serial invoice: no API id, so the operator cancels it in the ERP
+	// and confirms here instead.
+	const replacedInvoiceLegacy = $derived(replacedInvoicePending && !order?.erpReplacedInvoiceId);
+	let replacedCancelArmed = $state(false);
+	let replacedCancelling = $state(false);
+
+	async function cancelReplacedInvoice() {
+		if (!order) return;
+		// Two taps: the first arms, the second cancels — a cancel in the ERP has no undo.
+		if (!replacedCancelArmed) {
+			haptic(10);
+			replacedCancelArmed = true;
+			setTimeout(() => (replacedCancelArmed = false), 4000);
+			return;
+		}
+		replacedCancelArmed = false;
+		replacedCancelling = true;
+		try {
+			const res = await api.cancelReplacedErpInvoice(order.id, replacedInvoiceLegacy);
+			order = {
+				...order,
+				erpReplacedInvoiceId: res.data?.erpReplacedInvoiceId ?? null,
+				erpReplacedInvoiceUrl: res.data?.erpReplacedInvoiceUrl ?? null,
+				erpReplacedCancelledAt: res.data?.erpReplacedCancelledAt ?? null
+			};
+			toast.success(
+				replacedInvoiceLegacy
+					? 'سُجّل إلغاء فاتورة النظام القديمة'
+					: res.data?.alreadyCancelled
+						? 'فاتورة النظام القديمة كانت ملغاة في الـERP'
+						: 'أُلغيت فاتورة النظام القديمة في الـERP'
+			);
+		} catch (err) {
+			toast.error((err as Error).message);
+		} finally {
+			replacedCancelling = false;
+		}
+	}
+
+	function openReplacedInvoice() {
+		if (replacedInvoiceUrl) window.open(replacedInvoiceUrl, '_blank');
+	}
+
+	/**
+	 * A hand-made invoice's link is typed in the edit panel since 2026-11-17 —
+	 * the order page only shows the invoice. Every «تعديل» / «رابط يدوي» here,
+	 * and the dock's «رابط فاتورة», opens the panel on that field.
+	 */
+	/** Chat caught an invoice link: open the panel pointing at its field. */
+	let pointInvoice = $state(false);
+	function pointAtInvoice() {
+		pointInvoice = true;
+		editInvoiceLink();
+	}
+	// Asked for from the chat sheet, which got here by navigating to this order.
+	$effect(() => {
+		if (order && invoicePoint.pending === order.id && invoicePoint.take(order.id)) {
+			if (canLinkInvoice && !lockedOther) pointAtInvoice();
+			else toast.error('حقل رابط الفاتورة غير متاح لهذا الطلب الآن');
+		}
+	});
+
+	function editInvoiceLink() {
+		haptic(12);
+		editOpen = true;
+		// After the sheet has slid in: before that the field is not laid out.
+		setTimeout(() => {
+			const el = document.getElementById('edit-invoice-link');
+			el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+			el?.focus();
+		}, 350);
+	}
 
 	async function retryErp() {
 		if (!order) return;
@@ -772,6 +1118,63 @@
 	// fail: an action that cannot succeed should not be offered.
 	const noCustomerContact = $derived(Boolean(order?.suppressCustomerContact));
 
+	// Pack photo — the reseller's proof of what went in the box. Normally taken
+	// in the packing wizard; here it can be viewed, and attached to an order that
+	// already left (one packed before this step existed, or shot on another
+	// phone). Once sent, replacing an existing photo is an ADMIN's call.
+	const PHOTO_SENT = ['SENT_TO_CARRIER', 'SUCCESS', 'FAILED', 'COMPLETED_MANUAL'];
+	const PHOTO_BENCH = ['APPROVED', 'PACKED'];
+	let packPhotoSrc = $state<string | null>(null);
+	let packPhotoFor = $state<string | null>(null);
+	// Same rule as the server (packPhotoService.photoRefusal): after sending, a
+	// retake is anyone's for 30 minutes from the last photo — the blurry shot
+	// fixed on the spot — and an ADMIN's after that. `photoClock` ticks so the
+	// button goes away when the window closes, without a reload.
+	const RETAKE_MS = 30 * 60 * 1000;
+	let photoClock = $state(Date.now());
+	$effect(() => {
+		const t = setInterval(() => (photoClock = Date.now()), 30_000);
+		return () => clearInterval(t);
+	});
+	const photoFresh = $derived(
+		!!order?.packPhotoAt && photoClock - Date.parse(order.packPhotoAt) < RETAKE_MS
+	);
+	const retakeMinutesLeft = $derived(
+		order?.packPhotoAt
+			? Math.max(0, Math.ceil((Date.parse(order.packPhotoAt) + RETAKE_MS - photoClock) / 60_000))
+			: 0
+	);
+	const canAttachPhoto = $derived(
+		!!order && noCustomerContact && (
+			PHOTO_BENCH.includes(order.status) ||
+			(PHOTO_SENT.includes(order.status) && (!order.packPhotoAt || photoFresh || isAdmin))
+		)
+	);
+
+	$effect(() => {
+		const id = order?.id;
+		const at = order?.packPhotoAt;
+		if (!id || !at || !noCustomerContact) return;
+		const key = `${id}@${at}`;
+		if (packPhotoFor === key) return;
+		packPhotoFor = key;
+		void api.packPhotoUrl(id, at).then((url) => {
+			if (packPhotoFor !== key) {
+				if (url) URL.revokeObjectURL(url);
+				return;
+			}
+			if (packPhotoSrc) URL.revokeObjectURL(packPhotoSrc);
+			packPhotoSrc = url;
+		});
+	});
+
+	async function uploadPackPhoto(blob: Blob) {
+		if (!order) return;
+		await api.uploadPackPhoto(order.id, blob);
+		toast.success('أُرفقت الصورة — تظهر للموزع في بوابته');
+		await loadOrder();
+	}
+
 	/**
 	 * A dropship order's two figures are not on the same ledger, so they must not
 	 * be subtracted from each other.
@@ -792,8 +1195,14 @@
 	/** Prepaid — from the reseller's balance, or online by their customer. The
 	 *  driver collects nothing, and a bare 0 reads as a missing price. */
 	const noCollection = $derived((Number(order?.price) || 0) === 0 && itemsSubtotal > 0);
+	/** «على الحساب»: the goods are on the distributor's monthly ERP account and
+	 *  `price` is only the delivery collected at their office. Two ledgers, like
+	 *  dropship: the subtotal and the total must not be subtracted. */
+	const onAccount = $derived(Boolean(order?.onAccount));
+	/** The dropship customer paid the reseller online; `price` is what is left. */
+	const prepaidOnline = $derived(Number(order?.prepaidOnline) || 0);
 	// The wholesaler's own restock: ships to THEM, so unlike dropship there is
-	// no contact suppression to key on. Purple where dropship is gold.
+	// no contact suppression to key on. Purple where dropship is teal.
 	const isWholesale = $derived(order ? isWholesaleOrder(order) : false);
 	// Tap-to-open for the "لا تتصل" explainer. Hover handles a desk with no
 	// delay and no state; touch has no hover, and that is where the operators are.
@@ -814,6 +1223,21 @@
 	// must not push the order's own details down the screen.
 	let custHistory = $state<CustomerHistoryResponse | null>(null);
 	let historyOpen = $state(false);
+	/** «سجل الطلب» — the audit trail, closed until asked for. */
+	let auditOpen = $state(false);
+	let auditToggleEl = $state<HTMLButtonElement | null>(null);
+
+	/** Opening it reveals the page's last section, under the dock: without a
+	 *  scroll the tap looked like it did nothing. Bring the heading up to just
+	 *  under the sticky header so the entries unfold into view. */
+	async function toggleAudit() {
+		haptic(8);
+		auditOpen = !auditOpen;
+		if (!auditOpen) return;
+		await tick(); // the list is laid out at full height here, so there is room to scroll
+		const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+		auditToggleEl?.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
+	}
 	let historyLoadedFor = '';
 
 	async function loadCustomerHistory(id: string) {
@@ -888,9 +1312,18 @@
 
 	// Packing is the gate before carrier/ERP: available once approved (or packed
 	// but not yet sent). Hidden once a carrier order exists.
+	// An order closed «فاتورة ERP فقط» (COMPLETED_MANUAL, never handed to anyone)
+	// can still go out with a driver or Alwaseet — the same packing flow, without
+	// an admin first setting its status back by hand.
+	const canSendOn = $derived(
+		!!order &&
+			order.status === 'COMPLETED_MANUAL' &&
+			!hasTracking &&
+			!order.shipment?.carrierMethod
+	);
 	const canPack = $derived(
 		!!order &&
-			(order.status === 'APPROVED' || order.status === 'PACKED') &&
+			(order.status === 'APPROVED' || order.status === 'PACKED' || canSendOn) &&
 			!hasTracking &&
 			(order.items?.length ?? 0) > 0
 	);
@@ -898,11 +1331,81 @@
 	// Opens the same confirm dialog packing ends with (carrier / ERP choice).
 	const canSendNoItems = $derived(
 		!!order &&
-			(order.status === 'APPROVED' || order.status === 'PACKED') &&
+			(order.status === 'APPROVED' || order.status === 'PACKED' || canSendOn) &&
 			!hasTracking &&
 			(order.items?.length ?? 0) === 0
 	);
 	let packConfirmDirect = $state(false);
+
+	/**
+	 * Order lock — «حجز الطلب».
+	 *
+	 * The order is claimed by one operator and nobody else may move it. This
+	 * screen is where both sides of that are read: the holder gets an ordinary,
+	 * complete order with a release button, and everybody else gets the products
+	 * and the price with the phone and the address blurred out, no action dock,
+	 * and the holder's name to go and ask.
+	 *
+	 * The blur is not the enforcement — the server never sent those values, and
+	 * refuses every mutating call on the order with 423. This is only the part
+	 * that explains it.
+	 */
+	const lockedOther = $derived(lockedByOther(order));
+
+	const lockedMine = $derived(lockedByMe(order));
+	/** The amount to collect is withheld with the address — see LOCK_REDACTED_FIELDS. */
+	const priceHidden = $derived(lockHides(order, 'price'));
+	/** The lines too — names, quantities, prices — and with them the subtotal. */
+	const itemsHidden = $derived(lockHides(order, 'items'));
+	// Only an order still being worked can be claimed; past the carrier there is
+	// nothing left to protect (the server keeps the same list).
+	const canLock = $derived(
+		!!order &&
+			!order.lock &&
+			['PENDING_REVIEW', 'PENDING', 'PROCESSING', 'APPROVED', 'PACKED', 'FAILED'].includes(
+				order.status
+			)
+	);
+	// An admin can break somebody else's claim. Deliberately not silent: it lands
+	// in the order's history under their name and is pushed to the holder.
+	const canBreakLock = $derived(lockedOther && auth.user?.role === 'ADMIN');
+	let lockBusy = $state(false);
+
+	async function doLock() {
+		if (!order || lockBusy) return;
+		lockBusy = true;
+		haptic(15);
+		const t = toast.loading('جاري الحجز…');
+		try {
+			const res = await api.lockOrder(order.id);
+			uiSound.cue('lock');
+			toast.success(res.message || 'تم حجز الطلب لك', { id: t });
+			await loadOrder();
+			onChanged?.();
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		} finally {
+			lockBusy = false;
+		}
+	}
+
+	async function doUnlock() {
+		if (!order || lockBusy) return;
+		lockBusy = true;
+		haptic(12);
+		const t = toast.loading('جاري فك الحجز…');
+		try {
+			const res = await api.unlockOrder(order.id);
+			uiSound.cue('unlock');
+			toast.success(res.message || 'تم فك الحجز', { id: t });
+			await loadOrder();
+			onChanged?.();
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		} finally {
+			lockBusy = false;
+		}
+	}
 
 	// Cancel: pre-carrier (APPROVED/PACKED) or a late customer cancel on a SENT
 	// order — the latter also deletes it at Alwaseet.
@@ -931,7 +1434,7 @@
 	// Nothing to offer cancelling when no invoice is actually live in the ERP —
 	// same status set the ERP progress strip below already understands.
 	const hasCancellableInvoice = $derived(
-		['SETTLED', 'SUCCESS', 'UNSETTLED', 'PARTIAL'].includes(order?.erpInvoiceStatus ?? '')
+		['SETTLED', 'SUCCESS', 'UNSETTLED', 'PARTIAL'].includes(erpStatus ?? '')
 	);
 
 	function openCancel() {
@@ -988,16 +1491,6 @@
 	const tier = $derived(order ? customerTier(order) : null);
 	const orderRef = $derived(order ? orderLabel(order) : '');
 
-	// An unsettled or empty ERP invoice lives far down the order, well past the
-	// fold on a phone — so a banner rides at the top and scrolls to it. Pointing
-	// at the problem beats hoping the operator scrolls.
-	let erpStripEl = $state<HTMLElement | null>(null);
-	const erpAttention = $derived(erpAlertLabel(order?.erpInvoiceStatus));
-
-	function jumpToErpStrip() {
-		erpStripEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-	}
-
 	async function loadOrder() {
 		if (!auth.isAuthenticated || !orderId) return;
 		loading = true;
@@ -1044,29 +1537,90 @@
 	// deliberately NOT part of loadOrder: a slow or down ERP must never delay or
 	// break the order screen. Loads once per order, refreshable by hand.
 	let stock = $state<Record<string, ErpStockItem>>({});
-	let stockBranches = $state<string[]>([]);
 	let stockSuggestion = $state<ErpStockSuggestion | null>(null);
 	let stockLoading = $state(false);
 	let stockError = $state<string | null>(null);
 	let stockCheckedAt = $state<string | null>(null);
-	let stockLoadedFor = '';
+	let stockScheduled = $state(false);
+	let stockRequest = 0;
+
+	// Hover previews every line; activating any row pins or releases the whole list.
+	let linesPinned = $state(false);
+	let linesPreview = $state(false);
+	let animateDetails = $state(false);
+	const linesOpen = $derived(linesPinned || linesPreview);
+	let linesTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function linesShow(animate: boolean) {
+		if (linesTimer) clearTimeout(linesTimer);
+		animateDetails = animate;
+		linesPreview = true;
+	}
+	function linesHideSoon() {
+		if (linesPinned) return;
+		if (linesTimer) clearTimeout(linesTimer);
+		linesTimer = setTimeout(() => (linesPreview = false), 1000);
+	}
+	function toggleLinePin(e: MouseEvent) {
+		if (linesTimer) clearTimeout(linesTimer);
+		animateDetails = e.detail !== 0;
+		linesPreview = false;
+		linesPinned = !linesPinned;
+	}
+
+	// Does the ERP invoice say what the order says (GET /:id/erp-check)? Read once
+	// per open, and again past the server's minute when the order changes, since
+	// a save can rewrite the invoice. Only a mismatch is drawn: a hand edit in the
+	// ERP (ORD-2026-000678) or a line that never reached it, caught here rather
+	// than at settlement.
+	let erpCheck = $state<ErpCheck | null>(null);
+	let erpCheckKey = '';
+	const erpCheckFor = $derived(
+		order && !itemsHidden && auth.user?.role !== 'VIEWER' && (order.erpInvoiceUrl || order.shipment?.erpInvoiceUrl)
+			? `${order.id}|${order.erpInvoiceStatus ?? ''}|${order.updatedAt ?? ''}`
+			: null
+	);
+	$effect(() => {
+		const key = erpCheckFor;
+		if (!key) {
+			erpCheck = null;
+			erpCheckKey = '';
+			return;
+		}
+		if (key === erpCheckKey) return;
+		const id = key.split('|')[0];
+		const sameOrder = erpCheckKey.startsWith(`${id}|`);
+		if (!sameOrder) erpCheck = null;
+		erpCheckKey = key;
+		api.erpCheck(id, sameOrder)
+			.then((res) => {
+				if (erpCheckKey === key) erpCheck = res.success ? (res.data ?? null) : null;
+			})
+			.catch(() => {
+				/* the ERP being down is not an order problem */
+			});
+	});
+	const erpSide = (s: { qty: number; amount: number } | null) =>
+		s ? `${s.qty} × ${formatPrice(s.qty ? s.amount / s.qty : 0)}` : 'غير موجود';
 
 	async function loadStock(fresh = false) {
-		if (!order || stockLoading) return;
+		if (!order || itemsHidden || stockLoading) return;
+		const request = ++stockRequest;
+		stockScheduled = false;
 		stockLoading = true;
 		stockError = null;
 		try {
 			const res = await api.erpStock(order.id, fresh);
+			if (request !== stockRequest) return;
 			const next: Record<string, ErpStockItem> = {};
 			for (const item of res.items ?? []) next[item.sku] = item;
 			stock = next;
-			stockBranches = res.branches ?? [];
 			stockSuggestion = res.suggestion ?? null;
 			stockCheckedAt = res.checkedAt ?? null;
 		} catch (err) {
-			stockError = (err as Error).message;
+			if (request === stockRequest) stockError = (err as Error).message;
 		} finally {
-			stockLoading = false;
+			if (request === stockRequest) stockLoading = false;
 		}
 	}
 
@@ -1076,17 +1630,36 @@
 	// which says so.
 	const stockAuto = $derived(isFulfillable(order?.status));
 
+	const stockOrderId = $derived(!itemsHidden && order?.items?.length ? order.id : null);
 	$effect(() => {
-		const id = order?.id;
-		if (!id || id === stockLoadedFor) return;
-		if (!(order?.items?.length ?? 0)) return;
-		stockLoadedFor = id;
+		const id = stockOrderId;
+		const auto = stockAuto;
 		stock = {};
-		stockBranches = [];
+		stockLoading = false;
 		stockSuggestion = null;
 		stockError = null;
 		stockCheckedAt = null;
-		if (stockAuto) void loadStock(false);
+		stockScheduled = Boolean(id && auto);
+		// Give the order its first paint. Start in the next idle slot, with a
+		// bounded wait on a busy main thread. A manual check claims the slot early.
+		let idle: number | undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const start = () => {
+			if (stockScheduled && stockOrderId === id) void loadStock();
+		};
+		const frame = id && auto ? requestAnimationFrame(() => {
+			if (typeof window.requestIdleCallback === 'function') {
+				idle = window.requestIdleCallback(start, { timeout: 1000 });
+			} else {
+				timer = setTimeout(start, 0);
+			}
+		}) : undefined;
+		return () => {
+			stockRequest++;
+			if (frame !== undefined) cancelAnimationFrame(frame);
+			if (idle !== undefined) window.cancelIdleCallback(idle);
+			clearTimeout(timer);
+		};
 	});
 
 	// Per-number WhatsApp existence. true/false = checked; null = unknown (check
@@ -1167,9 +1740,11 @@
 	});
 
 	onDestroy(() => {
+		if (linesTimer) clearTimeout(linesTimer);
 		stopRefresh?.();
 		if (timerInterval) clearInterval(timerInterval);
 		if (reprintTimer) clearTimeout(reprintTimer);
+		if (justApprovedTimer) clearTimeout(justApprovedTimer);
 	});
 
 	// Runs once per order switch (order.id, not the useRefresh polling above) —
@@ -1206,6 +1781,11 @@
 		if (await copyText(url)) toast.success('تم نسخ الرابط');
 	}
 
+	// The one thing an approved order needs next is packing, and this screen
+	// already does it. Returning to the list made the operator hunt «للتجهيز» at
+	// the far corner of the screen and re-open the order they were looking at a
+	// second ago, so the order stays put instead: the status flips under them and
+	// the dock replaces موافقة with تجهيز in the same spot, under the same finger.
 	async function doApprove() {
 		if (!order) return;
 		submitting = true;
@@ -1213,17 +1793,34 @@
 		const t = toast.loading('جاري الموافقة…');
 		try {
 			await api.approve(order.id);
-			toast.success('تمت الموافقة — انتقل الطلب إلى «للتجهيز»', {
+			// Flip locally so the dock swaps on this frame — the approve response
+			// is a summary, not an Order. loadOrder then fills in what the server
+			// owns (history, approvedAt); it does not blank a loaded order.
+			order = { ...order, status: 'APPROVED' };
+			uiSound.cue('success');
+			flashNextStep();
+			toast.success('تمت الموافقة — التالي: التجهيز', {
 				id: t,
-				action: { label: 'عرض', onClick: () => jumpTo('approved') }
+				action: { label: 'تجهيز الآن', onClick: startNextStep }
 			});
+			onChanged?.();
 			onMoved?.('approved');
-			finishAction();
+			// The card left «بانتظار», so move the list with it — otherwise the
+			// pane beside it shows an order that list no longer holds.
+			markListTab('approved');
+			void loadOrder();
 		} catch (err) {
 			toast.error((err as Error).message, { id: t });
 		} finally {
 			submitting = false;
 		}
+	}
+
+	// What the dock's highlighted button does, reachable from the toast too.
+	function startNextStep() {
+		haptic(12);
+		if (canPack) packOpen = true;
+		else if (canSendNoItems) packConfirmDirect = true;
 	}
 
 	async function doReject() {
@@ -1323,12 +1920,29 @@
 		haptic([30, 50, 30]);
 		const t = toast.loading('جاري إرسال أمر الطباعة…');
 		try {
-			await api.reprint(order.id);
+			// An own-driver order has no carrier receipt; its label is ours.
+			if (isLocalOrder) await api.printLocalLabel(order.id);
+			else await api.reprint(order.id);
 			toast.success('تم إرسال أمر الطباعة إلى الطابعة', { id: t });
 		} catch (err) {
 			toast.error((err as Error).message, { id: t });
 		}
 	}
+
+	// The action dock's buttons: one size, a handful of tones (see the dock).
+	// Built on the secondary variant, which carries no dark-mode background of
+	// its own to outrank these (outline's dark:bg-input/30 did, once).
+	const dockBtn =
+		'apple-press h-10 gap-1.5 rounded-xl border px-3.5 text-[13px] font-bold transition-colors max-sm:flex-1 sm:h-9 [&_svg]:size-4';
+	const dockTone = {
+		neutral: 'border-border/60 bg-secondary/70 text-foreground hover:bg-secondary active:bg-secondary',
+		primary:
+			'border-emerald-500/40 bg-emerald-600 text-white shadow-[0_2px_10px_rgba(16,185,129,0.3)] hover:bg-emerald-500 active:bg-emerald-700',
+		danger: 'border-rose-500/30 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 active:bg-rose-500/25 dark:text-rose-300',
+		warn: 'border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 active:bg-amber-500/25 dark:text-amber-300',
+		waiting: 'animate-wait-pulse border-sky-500/40 bg-sky-500/10 text-sky-700 disabled:opacity-90 dark:text-sky-300',
+		armed: 'border-sky-600 bg-sky-600 text-white hover:bg-sky-600 active:bg-sky-700'
+	};
 
 	function openErpInvoice() {
 		const link = order?.erpInvoiceUrl || order?.shipment?.erpInvoiceUrl;
@@ -1355,6 +1969,8 @@
 	}
 </script>
 
+
+
 <svelte:head>
 	{#if mode === 'page'}
 		<title>{order?.customerName ? `${order.customerName} — طلبات` : 'طلب — طلبات'}</title>
@@ -1370,14 +1986,13 @@
 {:else}
 	<!-- h-dvh (not min-h-dvh) so the body scrolls internally and the actions
 	     footer stays pinned to the bottom of the screen -->
-	<!-- A dropship order is gold end to end, not just badged as one. amber-400
-	     rather than amber-500 throughout: the 500 is orange enough to read as a
-	     warning state, which is a meaning this screen already spends elsewhere. -->
+	<!-- A dropship order is Elak Alsafi teal end to end, not just badged as one,
+	     so the amber warnings on this screen stand clear of it. -->
 	<div
 		class={cn(
 			'flex flex-col',
 			noCustomerContact
-				? 'bg-amber-400/20 dark:bg-amber-400/[0.10]'
+				? 'bg-elak-mint/25 dark:bg-elak-mint/[0.10]'
 				: isWholesale
 					? 'bg-violet-400/20 dark:bg-violet-400/[0.10]'
 					: 'bg-background',
@@ -1391,13 +2006,18 @@
 		     and the screen opened with furniture instead of with the order. Now one
 		     line answers who, which order, how old, and what state — and the title is
 		     gone, because a screen showing one order need not announce that it is a
-		     screen showing one order. -->
+		     screen showing one order.
+		     Two rows inside it where it is too narrow for one: name and channel,
+		     then number and status. Sized by the bar, not the screen, because the
+		     same bar sits in the desktop side panel. On one row at 390px the number
+		     and channel, which cannot shrink, squeezed the name to nothing and ran
+		     under the status pill. -->
 		<header
-			class="sticky top-2 z-30 mx-3 my-2 flex shrink-0 items-center gap-2 rounded-3xl border px-2.5 py-2 shadow-[0_4px_20px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-inset backdrop-blur-3xl backdrop-saturate-200 transition-all dark:shadow-[0_8px_30px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] {noCustomerContact
-				? 'border-amber-500/30 bg-amber-100/80 ring-amber-500/25 dark:border-amber-400/20 dark:bg-amber-400/[0.12] dark:ring-amber-400/20'
+			class="@container sticky top-2 z-30 mx-3 my-2 flex shrink-0 items-center gap-2 rounded-3xl border px-2.5 py-2 shadow-[0_4px_20px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-inset dark:backdrop-blur-3xl dark:backdrop-saturate-200 transition-all dark:shadow-[0_8px_30px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] {noCustomerContact
+				? 'border-elak/30 bg-elak-mint/95 ring-elak/25 dark:border-elak-mint/20 dark:bg-elak-mint/[0.12] dark:ring-elak-mint/20'
 				: isWholesale
-					? 'border-violet-500/30 bg-violet-100/80 ring-violet-500/25 dark:border-violet-400/20 dark:bg-violet-400/[0.12] dark:ring-violet-400/20'
-					: 'border-black/[0.08] bg-white/80 ring-white/80 dark:border-white/[0.12] dark:bg-[#18181c]/85 dark:ring-white/[0.08]'}"
+					? 'border-violet-500/30 bg-violet-100/95 ring-violet-500/25 dark:border-violet-400/20 dark:bg-violet-400/[0.12] dark:ring-violet-400/20'
+					: 'border-black/[0.08] bg-white/95 ring-white/80 dark:border-white/[0.12] dark:bg-[#18181c]/85 dark:ring-white/[0.08]'}"
 		>
 			{#if mode === 'page'}
 				<Button variant="ghost" class="apple-press h-9 shrink-0 rounded-full bg-black/5 px-2.5 text-sm font-bold text-foreground hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15 [&_svg]:size-4.5" onclick={back}>
@@ -1416,16 +2036,12 @@
 			{/if}
 
 			{#if order}
-				<div class="flex min-w-0 flex-1 items-center gap-2">
-					<!-- The reseller's name leads on a dropship order — the order is
-					     theirs. The recipient is named in the contact block below, beside
-					     the address and phone it belongs to. Truncates first: everything
-					     after it is an identifier and cannot be shortened. -->
-					<h1 class="min-w-0 shrink truncate text-sm font-black tracking-tight sm:text-base">
-						{(noCustomerContact ? order.resellerName : order.customerName) ||
-							order.customerName ||
-							'-'}
-					</h1>
+				<div class="flex min-w-0 flex-1 flex-col gap-0.5 @xl:flex-row @xl:items-center @xl:gap-2">
+				<div class="flex min-w-0 items-center gap-2">
+					<!-- No name up here (2026-11-17). The bar is the ORDER — its number,
+					     its channel, its age, its state and who holds it. The customer is
+					     named in the shipping card, beside the phone and address that are
+					     theirs; on a dropship order the reseller is named there too. -->
 					{#if noCustomerContact || isWholesale}
 						<!-- The channel, still shouted, in one line's worth of room. It was a
 						     display-face headline where the title used to be; it outranks
@@ -1434,7 +2050,7 @@
 						     and must never be handed Arabic (see app.css). -->
 						<span
 							class="shrink-0 bg-gradient-to-b bg-clip-text font-extrabold whitespace-nowrap uppercase text-transparent {noCustomerContact
-								? 'from-amber-500 to-amber-700 dark:from-amber-200 dark:to-amber-400'
+								? 'from-elak/75 to-elak dark:from-elak-mint dark:to-elak-mint/75'
 								: 'from-violet-500 to-violet-700 dark:from-violet-200 dark:to-violet-400'}"
 							style="font-family: var(--font-display); font-size: 0.72rem; letter-spacing: 0.06em;"
 						>
@@ -1448,16 +2064,10 @@
 							{source.label}
 						</span>
 					{/if}
-					{#if tier}
-						<span
-							class="hidden shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap sm:inline {tier.class}"
-							title="عدد الطلبات المكتملة السابقة: {tier.count}"
-						>
-							{tier.label} · {prevOrdersLabel(tier.count)}
-						</span>
-					{/if}
+				</div>
 
-					<span class="bg-border/70 h-4 w-px shrink-0" aria-hidden="true"></span>
+				<div class="flex min-w-0 items-center gap-2 @xl:shrink-0 @xl:grow">
+					<span class="bg-border/70 hidden h-4 w-px shrink-0 @xl:block" aria-hidden="true"></span>
 
 					<!-- The reference and copying it are one control now. An operator
 					     quoting the number on the phone or pasting it into the ERP taps the
@@ -1472,38 +2082,100 @@
 					>
 						<Hash class="text-primary size-3.5 shrink-0" />
 						<span class="font-mono text-sm font-extrabold tracking-tight tabular-nums">{orderRef}</span>
-						<Copy class="size-3 shrink-0 opacity-40 transition-opacity group-hover:opacity-90" />
+						<Copy class="hidden size-3 shrink-0 opacity-40 transition-opacity group-hover:opacity-90 @sm:block" />
 					</button>
 
-					<!-- Age and date drop below md: the phone keeps one clean line, and
-					     the same pair is on the order card the operator arrived from. -->
-					<span class="text-muted-foreground hidden shrink-0 items-baseline gap-1.5 text-[11px] md:flex">
+					<!-- Age and date drop on a narrow bar: the same pair is on the order
+					     card the operator arrived from. -->
+					<span class="text-muted-foreground hidden shrink-0 items-baseline gap-1.5 text-[11px] @4xl:flex">
 						<span class="text-foreground text-xs font-bold">{createdAge}</span>
 						<span dir="ltr">{formatDateTime(order.createdAt)}</span>
 					</span>
-				</div>
 
-				{#if isAdmin}
-					<button
-						type="button"
-						onclick={() => { haptic(10); statusOpen = true; }}
-						title="تغيير الحالة"
-						class="inline-flex shrink-0 items-center gap-1 rounded-full border-2 px-2.5 py-1 text-xs font-bold whitespace-nowrap transition-opacity active:opacity-70 {badge.class}"
-					>
-						{badge.label}
-						<Pencil class="size-3 opacity-60" />
-					</button>
-				{:else}
-					<span
-						class="shrink-0 rounded-full border-2 px-2.5 py-1 text-xs font-bold whitespace-nowrap {badge.class}"
-					>
-						{badge.label}
-					</span>
-				{/if}
+					<!-- The one thing here that may shorten: the number cannot. -->
+					{#if isAdmin}
+						<button
+							type="button"
+							onclick={() => { haptic(10); statusOpen = true; }}
+							title="تغيير الحالة"
+							class={cn(
+								'ms-auto inline-flex min-w-0 items-center gap-1 rounded-full border-2 px-2.5 py-1 text-xs font-bold whitespace-nowrap transition-opacity active:opacity-70',
+								badge.class,
+								justApproved && 'animate-status-swap'
+							)}
+						>
+							<span class="min-w-0 truncate">{badge.label}</span>
+							<Pencil class="size-3 shrink-0 opacity-60" />
+						</button>
+					{:else}
+						<span
+							class={cn(
+								'ms-auto min-w-0 truncate rounded-full border-2 px-2.5 py-1 text-xs font-bold whitespace-nowrap',
+								badge.class,
+								justApproved && 'animate-status-swap'
+							)}
+						>
+							{badge.label}
+						</span>
+					{/if}
+				</div>
+				</div>
 			{:else}
 				<!-- Nothing to identify yet. The title only appears while the order is
 				     still loading or failed to. -->
 				<h1 class="flex-1 truncate text-center text-sm font-black tracking-tight">تفاصيل الطلب</h1>
+			{/if}
+
+			<!-- Who owns it (order assignment): beside the lock, the softer of the
+			     two — a mark anyone may move. -->
+			{#if order}
+				<HolderLine {order} />
+			{/if}
+
+			<!-- «حجز الطلب», as a control on the bar rather than a strip across the
+			     page: claiming an order is a small act most orders never need, and
+			     the state of a claim is a fact about the order, like its status.
+			     Free → a lock to press. Mine → «محجوز لك», pressing releases it.
+			     Someone else's → their name; an admin may break it, after asking,
+			     because that is written into the history and pushed to the holder. -->
+			{#if order && (lockedOther || lockedMine || canLock)}
+				{#if lockedOther}
+					<button
+						type="button"
+						disabled={!canBreakLock || lockBusy}
+						onclick={() => {
+							if (confirm(`فك حجز ${order?.lock?.by.name ?? ''}؟ يُسجَّل باسمك ويصله إشعار.`)) void doUnlock();
+						}}
+						title={`محجوز لدى ${order.lock?.by.name} · ${lockAge(order.lock)}${order.lock?.note ? ` — ${order.lock.note}` : ''}\nالعنوان والهاتف مخفيان ولا يمكن تعديله أو تجهيزه حتى يفك الحجز.${canBreakLock ? '\nاضغط لفك الحجز (إدارة).' : ''}`}
+						class="inline-flex h-8 max-w-44 shrink-0 items-center gap-1 rounded-full border-2 border-dashed border-slate-400/70 bg-slate-500/10 px-2.5 text-xs font-bold text-slate-700 disabled:cursor-default dark:border-slate-500/60 dark:text-slate-300"
+					>
+						{#if lockBusy}<Loader2 class="size-3.5 shrink-0 animate-spin" />{:else}<Lock class="size-3.5 shrink-0" />{/if}
+						<span class="min-w-0 truncate">{order.lock?.by.name}</span>
+					</button>
+				{:else if lockedMine}
+					<button
+						type="button"
+						disabled={lockBusy}
+						onclick={doUnlock}
+						title={`محجوز لك · ${lockAge(order.lock)}${order.lock?.note ? ` — ${order.lock.note}` : ''}\nلا يوافق عليه أو يجهّزه غيرك، ويُفك تلقائياً عند التجهيز. اضغط لفك الحجز.`}
+						class="group inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 text-xs font-bold text-sky-800 transition-colors hover:bg-sky-500/25 dark:text-sky-300"
+					>
+						{#if lockBusy}<Loader2 class="size-3.5 shrink-0 animate-spin" />{:else}<Lock class="size-3.5 shrink-0 group-hover:hidden" /><LockOpen class="hidden size-3.5 shrink-0 group-hover:block" />{/if}
+						<span class="hidden @md:inline">محجوز لك</span>
+					</button>
+				{:else}
+					<Button
+						variant="ghost"
+						size="icon"
+						class="apple-press size-9 shrink-0 rounded-full bg-black/5 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15 [&_svg]:size-4"
+						aria-label="احجز الطلب لك"
+						title="احجز الطلب لك — لا يجهّزه غيرك حتى تفك الحجز"
+						disabled={lockBusy}
+						onclick={doLock}
+					>
+						{#if lockBusy}<Loader2 class="animate-spin" />{:else}<Lock />{/if}
+					</Button>
+				{/if}
 			{/if}
 
 			<Button
@@ -1536,6 +2208,190 @@
 			<div
 				class="flex-1 overflow-y-auto px-4 py-3 lg:[background-image:radial-gradient(45%_45%_at_88%_8%,rgb(148_163_184/0.12),transparent_70%),radial-gradient(48%_48%_at_8%_92%,rgb(100_116_139/0.10),transparent_70%)] [&_.row]:flex [&_.row]:items-start [&_.row]:gap-2.5 [&_.row]:py-2"
 			>
+				<!-- Where the order is, on one line, with the customer's WhatsApp
+				     answer as a chip at its end. The answer was a full-width band of
+				     its own near the bottom; it is a fact about where the order stands,
+				     so it sits with the stages. See OrderProgressRail.svelte. -->
+				<OrderProgressRail {order}>
+					{#if noCustomerContact}
+						<!-- Dropship: we never message the reseller's customer. Said, so the
+						     missing confirmation does not read as something broken. -->
+						<span
+							class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold border-elak/40 bg-elak/10 text-elak dark:border-elak-mint/40 dark:bg-elak-mint/10 dark:text-elak-mint"
+							title="لا تُرسل أي رسالة إلى هذا الزبون — طلب دروبشيبنغ، والزبون يخص الموزع. يتابع الموزع حالة الطلب من حسابه."
+						>
+							<MessageCircleOff class="size-3.5" /> لا رسائل للزبون
+						</span>
+					{:else if order.customerConfirmation === 'CONFIRMED'}
+						<span class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400" title="أكد الزبون الطلب عبر واتساب">
+							<CircleCheck class="animate-approve-beat size-3.5" /> أكد الزبون
+						</span>
+					{:else if order.customerConfirmation === 'CANCELLED'}
+						<span class="animate-reject-shake inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400" title="ألغى الزبون الطلب عبر واتساب">
+							<CircleX class="size-3.5" /> ألغى الزبون
+						</span>
+					{:else if order.customerConfirmation === 'NO_RESPONSE'}
+						<span class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400" title="لم يرد الزبون على رسالة التأكيد">
+							<Hourglass class="size-3.5" /> لم يرد الزبون
+						</span>
+					{:else if order.customerConfirmation}
+						<span class="animate-wait-pulse inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300" title="بانتظار تأكيد الزبون عبر واتساب">
+							<Hourglass class="size-3.5" /> بانتظار التأكيد
+						</span>
+						{#if canResendConfirmation}
+							<button
+								type="button"
+								onclick={() => { haptic(10); resendConfirmOpen = true; }}
+								disabled={resendingConfirmation}
+								title="إعادة إرسال رسالة التأكيد"
+								class="apple-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold transition-all active:opacity-80 disabled:opacity-50 border-sky-500/40 bg-sky-500/15 text-sky-800 hover:bg-sky-500/25 dark:text-sky-200"
+							>
+								{#if resendingConfirmation}<Loader2 class="size-3.5 animate-spin" />{:else}<MessageSquarePlus class="size-3.5" />{/if}
+								إعادة إرسال
+							</button>
+						{/if}
+					{/if}
+					{#if !noCustomerContact && canMarkConfirmed && order.customerConfirmation !== 'CONFIRMED' && order.customerConfirmation !== 'CANCELLED'}
+						<button
+							type="button"
+							onclick={() => { haptic(10); confirmCustomerOpen = true; }}
+							title="تأكيد الزبون يدوياً"
+							class="apple-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-bold transition-all active:opacity-80 disabled:opacity-50 border-emerald-500/40 bg-emerald-600 text-white hover:bg-emerald-500"
+						>
+							<UserCheck class="size-3.5" /> تأكيد يدوي
+						</button>
+					{/if}
+				</OrderProgressRail>
+
+				<!-- The ERP invoice, right under the stages since 2026-11-17. It lived
+				     after the products, so on an order with long lines the invoice — and
+				     the field for pasting a hand-made one — sat below the fold, and some
+				     operators never found it. Up here it is on screen however many items
+				     the order has. -->
+				<div class="mb-3 flex flex-wrap items-center gap-2 empty:hidden [&>*]:max-w-full">
+				<!-- The pack's send to Alwaseet failed: the order stayed packed and in
+				     the packing tab (lifecycle.js failStatus), and packing it again is
+				     the retry. The carrier's own words, so nobody guesses. -->
+				{#if order.status === 'PACKED' && order.shipment?.status === 'FAILED'}
+					<div class="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/[0.06] px-3 py-2 text-sm" role="alert">
+						<AlertTriangle class="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400" />
+						<div class="min-w-0 flex-1">
+							<div class="font-bold">لم يُرسل إلى الوسيط — بقي في التجهيز</div>
+							<div class="text-muted-foreground text-xs">
+								{String((order.shipment.apiResponse as { error?: string } | null)?.error || 'فشل الإرسال إلى الوسيط')}
+							</div>
+						</div>
+					</div>
+				{/if}
+				<!-- ERP invoice (background job) progress -->
+				{#if erpStatus || canLinkInvoice}
+					{#if erpStatus === 'MANUAL' || erpStatus === 'SUCCESS' || erpStatus === 'SETTLED'}
+						<!-- An invoice that is simply there: nothing up here. The dock's
+						     «فاتورة ERP» opens it, and the edit panel's ERP section says
+						     whether it was posted and holds the link that replaces it.
+						     A hand-made one went first (2026-11-17), the system's own
+						     followed (2026-11-18): a green «جاهزة — فتح» row atop every
+						     shipped order said nothing the dock did not. -->
+					{:else if erpStatus === 'QUEUED' || erpStatus === 'PROCESSING'}
+						<div class="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-sm text-blue-700 dark:text-blue-400">
+							<Loader2 class="size-4 animate-spin" />
+							<span class="font-semibold">جاري إنشاء فاتورة ERP في الخلفية…</span>
+						</div>
+					{:else if erpStatus === 'PARTIAL'}
+						<!-- The invoice EXISTS but carries no line items. Amber, not red:
+						     red reads as "nothing happened", and something did — there is a
+						     live empty invoice that has to be filled or voided. No retry
+						     button here on purpose: re-running creation would make a second
+						     invoice, since nothing keys on the reference. -->
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								onclick={openErpInvoice}
+								class="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-sm font-semibold text-amber-700 active:opacity-90 dark:text-amber-400"
+							>
+								<AlertTriangle class="size-4 shrink-0" />
+								<span class="min-w-0 flex-1 text-right">فاتورة أُنشئت بدون أصناف — الفاتورة فارغة</span>
+								<Receipt class="size-4 shrink-0" />
+							</button>
+							{#if canLinkInvoice && erpUrl}
+								<Button variant="outline" size="sm" class="h-8 shrink-0 text-xs" onclick={editInvoiceLink}>تعديل</Button>
+							{/if}
+						</div>
+					{:else if erpStatus === 'UNSETTLED'}
+						<!-- Invoice created and filled correctly; only the print/settle step
+						     did not run, so the ERP has not marked it packed. Links to the
+						     invoice edit page — the operator settles it from there. -->
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								onclick={openErpInvoice}
+								class="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-sm font-semibold text-sky-700 active:opacity-90 dark:text-sky-400"
+							>
+								<AlertTriangle class="size-4 shrink-0" />
+								<span class="min-w-0 flex-1 text-right">الفاتورة جاهزة لكن غير مرحّلة — افتحها ورحلها</span>
+								<Receipt class="size-4 shrink-0" />
+							</button>
+							{#if canLinkInvoice && erpUrl}
+								<Button variant="outline" size="sm" class="h-8 shrink-0 text-xs" onclick={editInvoiceLink}>تعديل</Button>
+							{/if}
+						</div>
+					{:else if erpStatus === 'FAILED'}
+						<div class="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-400">
+							<span class="flex items-center gap-2 font-semibold"><AlertTriangle class="size-4" /> فشل إنشاء فاتورة ERP</span>
+							<div class="flex shrink-0 gap-1.5">
+								{#if canLinkInvoice}
+									<Button variant="outline" size="sm" class="h-8 text-xs" onclick={editInvoiceLink}>رابط يدوي</Button>
+								{/if}
+								<Button variant="outline" size="sm" class="h-8 gap-1.5 text-xs" onclick={retryErp}>
+									<RefreshCw class="size-3.5" /> إعادة
+								</Button>
+							</div>
+						</div>
+					{:else if erpStatus === 'CANCELLED'}
+						<div class="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-1.5 text-sm text-muted-foreground">
+							<Receipt class="size-4 shrink-0" />
+							<span class="flex-1 font-semibold">فاتورة الـERP أُلغيت</span>
+							{#if canLinkInvoice}
+								<Button variant="outline" size="sm" class="h-8 text-xs" onclick={editInvoiceLink}>رابط يدوي</Button>
+							{/if}
+						</div>
+					{/if}
+
+					{#if invoicedCustomer}
+						<div class="text-muted-foreground mt-1.5 flex items-center gap-1.5 text-xs">
+							<Receipt class="size-3.5 shrink-0" />
+							حساب الزبون في الـERP
+							<span class="text-foreground font-bold">{invoicedCustomer}</span>
+						</div>
+					{/if}
+
+					<!-- The invoice is real but sits on the wrong debtor: it went to the
+					     branch instead of this reseller. Said here rather than left to
+					     bookkeeping, because from the ERP side it looks like an ordinary
+					     branch invoice. Two causes, and they do not have the same fix: with
+					     no ref on the order nobody linked this reseller in Genelog, while a
+					     ref that IS there means the link exists on our side and the ERP
+					     account no longer carries that mark — telling an operator to link an
+					     account they can already see linked sends them nowhere. -->
+					{#if order.erpBilledToBranch}
+						<div class="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
+							<AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
+							<span>
+								{#if order.erpCustomerRef}
+									سُجّلت الفاتورة على حساب الفرع لا على حساب {order.resellerName || 'الموزع'} —
+									حسابه مربوط في Genelog لكن الـERP لا يعرف علامة الربط ({order.erpCustomerRef})،
+									غالباً لأن حساباً آخر أخذها. أعد ربط حسابه من صفحة الموزعين في Genelog.
+								{:else}
+									سُجّلت الفاتورة على حساب الفرع لا على حساب {order.resellerName || 'الموزع'} —
+									اربط حسابه في الـERP من صفحة الموزعين في Genelog لتذهب فواتيره القادمة إليه.
+								{/if}
+							</span>
+						</div>
+					{/if}
+				{/if}
+				</div>
+
+
 				<!-- Column split at lg+: details, products and the conversation side by
 				     side to use the horizontal room a desktop/tablet has. In RTL the
 				     first grid child sits at the start (right), so details land right,
@@ -1550,22 +2406,7 @@
 				     keep the full width. -->
 				<div class="lg:grid lg:grid-cols-2 lg:items-start lg:gap-5 xl:grid-cols-3">
 				<!-- Order details column (right at lg+). Frosted-glass panel on mobile and desktop. -->
-				<div class="mb-4 rounded-2xl border border-border/60 bg-card/65 p-4 shadow-lg ring-1 ring-white/15 ring-inset backdrop-blur-xl backdrop-saturate-200 lg:mb-0">
-				<!-- Points at the ERP problem sitting far below the fold. Tapping
-				     scrolls to it; the arrow bounces so it reads as "down there",
-				     not as another badge. -->
-				{#if erpAttention}
-					<button
-						type="button"
-						onclick={jumpToErpStrip}
-						class="mb-3 flex w-full items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm font-bold text-amber-700 active:opacity-80 dark:text-amber-400"
-					>
-						<AlertTriangle class="size-4 shrink-0" />
-						<span class="min-w-0 flex-1 text-right">{erpAttention} — اضغط للانتقال</span>
-						<ArrowDown class="animate-erp-point size-4 shrink-0" />
-					</button>
-				{/if}
-
+				<div class="mb-4 order-surface rounded-2xl border border-border/60 bg-card/95 dark:bg-card/65 p-4 shadow-lg ring-1 ring-white/15 ring-inset dark:backdrop-blur-xl dark:backdrop-saturate-200 lg:mb-0">
 				{#if order.duplicateOf}
 					{@const dup = order.duplicateOf}
 					{@const exactDup = dup.type === 'exact'}
@@ -1595,6 +2436,31 @@
 								فتح الطلب السابق
 							</a>
 						</div>
+					</div>
+				{/if}
+
+				<!-- A region off the list cannot ship at all: red, and one tap to
+				     the edit panel, whose picker takes only the list's regions. -->
+				{#if regionUnlisted}
+					<div class="mb-3 rounded-lg border border-red-500/50 bg-red-500/10 p-3">
+						<p class="flex items-center gap-2 text-sm font-bold text-red-700 dark:text-red-400">
+							<AlertTriangle class="size-4 shrink-0" />
+							{#if order.regionName}
+								المنطقة «{order.regionName}» مكتوبة يدوياً وليست من قائمة الوسيط
+							{:else}
+								الطلب بلا منطقة من قائمة الوسيط
+							{/if}
+						</p>
+						<p class="mt-1 text-xs leading-relaxed text-red-700/90 dark:text-red-400/90">
+							لن يُرسل الطلب إلى الوسيط حتى تُختار المنطقة من القائمة.
+						</p>
+						<button
+							type="button"
+							onclick={() => { haptic(12); editOpen = true; }}
+							class="mt-2 rounded-md border border-red-500/50 px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-500/10 dark:text-red-400"
+						>
+							اختيار المنطقة
+						</button>
 					</div>
 				{/if}
 
@@ -1758,7 +2624,7 @@
 										type="button"
 										onclick={(e) => { e.stopPropagation(); noCallOpen = !noCallOpen; }}
 										aria-expanded={noCallOpen}
-										class="inline-flex cursor-help items-center gap-1 rounded-md border border-amber-600/50 bg-amber-500/20 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-300"
+										class="inline-flex cursor-help items-center gap-1 rounded-md border border-elak/45 bg-elak/15 px-2 py-0.5 text-xs font-semibold text-elak dark:border-elak-mint/45 dark:bg-elak-mint/15 dark:text-elak-mint"
 									>
 										<MessageCircleOff class="size-3" /> لا تتصل — يتابعه الموزع
 									</button>
@@ -1768,13 +2634,13 @@
 									     on that side; anchoring the other way clipped it against the
 									     scroll container. -->
 									<div
-										class="pointer-events-none absolute top-full z-50 mt-1 hidden w-[min(20rem,72vw)] rounded-lg border border-amber-600/40 bg-popover p-2.5 text-start shadow-lg group-hover:block {noCallOpen
+										class="pointer-events-none absolute top-full z-50 mt-1 hidden w-[min(20rem,72vw)] rounded-lg border border-elak/40 bg-popover p-2.5 dark:border-elak-mint/40 text-start shadow-lg group-hover:block {noCallOpen
 											? '!block'
 											: ''}"
 										style="inset-inline-end: 0;"
 										role="tooltip"
 									>
-										<p class="text-xs font-bold text-amber-800 dark:text-amber-300">
+										<p class="text-xs font-bold text-elak dark:text-elak-mint">
 											هذا الزبون يخص الموزع
 										</p>
 										<p class="text-muted-foreground mt-1 text-[11px] leading-relaxed">
@@ -1809,11 +2675,45 @@
 					</div>
 				{/snippet}
 
+				<!--
+				  A line the lock is withholding.
+
+				  Blurred filler, not the real value blurred: the phone and the address
+				  never left the server for this operator, so there is nothing behind
+				  this to screenshot, zoom or read out of the DOM. The shape is right so
+				  the block still looks like an order rather than a broken screen, and
+				  select-none + aria-hidden keep the filler out of a copy and out of a
+				  screen reader — it is decoration standing in for a fact, and reading
+				  it aloud as if it were the address would be worse than silence.
+
+				  No label beside it: the banner at the top of the screen already names
+				  the holder, and repeating it on every blurred line turned three
+				  withheld facts into four sentences saying the same thing.
+				-->
+				{#snippet lockedLine(kind: 'phone' | 'address', filler: string)}
+					<div class="row">
+						{#if kind === 'phone'}
+							<Phone class="mt-0.5 size-4 shrink-0 text-slate-400" />
+						{:else}
+							<MapPin class="mt-0.5 size-4 shrink-0 text-slate-400" />
+						{/if}
+						<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+							<span
+								class="pointer-events-none truncate font-semibold opacity-70 blur-[5px] select-none"
+								aria-hidden="true"
+								dir={kind === 'phone' ? 'ltr' : undefined}
+							>
+								{filler}
+							</span>
+						</div>
+					</div>
+				{/snippet}
+
 				<!-- The reseller, above their customer, because on these orders they are
 				     the only person an operator may actually call. -->
 				{#if noCustomerContact && (order.resellerName || order.resellerPhone)}
 					<div class="row">
-						<Store class="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+						<Store class="text-elak dark:text-elak-mint mt-0.5 size-4 shrink-0" />
 						<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
 							<span class="font-semibold">{order.resellerName || 'موزع'}</span>
 							{#if order.resellerPhone}
@@ -1847,21 +2747,54 @@
 					</div>
 				{/if}
 
-				<!-- Who the parcel is actually for. The title above names the reseller
-				     on these orders, and this was the only other place the recipient
-				     appeared — a packer reading nothing but an address and a phone
-				     has no name to write on the box or give the driver. -->
-				{#if noCustomerContact && order.customerName}
+				{#if noCustomerContact && (order.packPhotoAt || canAttachPhoto)}
 					<div class="row">
-						<User class="mt-0.5 size-4 shrink-0 text-sky-500" />
+						<Camera class="text-elak dark:text-elak-mint mt-0.5 size-4 shrink-0" />
 						<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-							<span class="font-semibold">{order.customerName}</span>
-							<span class="text-muted-foreground text-xs">زبون الموزع — المستلم</span>
+							{#if packPhotoSrc && order.packPhotoAt}
+								<button type="button" class="shrink-0" onclick={(e) => openViewer(e, packPhotoSrc!)}>
+									<img src={packPhotoSrc} alt="صورة التجهيز" class="size-14 rounded-lg object-cover" />
+								</button>
+							{/if}
+							<span class="text-sm">
+								{order.packPhotoAt ? `صورة التجهيز · ${formatDateTime(order.packPhotoAt)}` : 'لا توجد صورة تجهيز'}
+							</span>
+							{#if order.packPhotoAt && photoFresh && !isAdmin && PHOTO_SENT.includes(order.status)}
+								<span class="text-muted-foreground text-xs">تگدر تعيدها خلال {retakeMinutesLeft} دقيقة</span>
+							{/if}
+							{#if canAttachPhoto}
+								<PackPhotoPicker orderId={order.id} onRemote={() => void loadOrder()} upload={uploadPackPhoto} hasPhoto={!!order.packPhotoAt} size="sm" />
+							{/if}
 						</div>
 					</div>
 				{/if}
 
-				{#if order.customerPhone}
+				<!-- Who the parcel is for, first in the shipping card: the name sits with
+				     the phone and the address that are theirs, not in the title bar
+				     (2026-11-17). On a dropship order this is the reseller's customer —
+				     the recipient — and the reseller is the row above. -->
+				{#if order.customerName}
+					<div class="row">
+						<User class="mt-0.5 size-4 shrink-0 text-sky-500" />
+						<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+							<span class="text-base font-black">{order.customerName}</span>
+							{#if noCustomerContact}
+								<span class="text-muted-foreground text-xs">زبون الموزع — المستلم</span>
+							{:else if tier}
+								<span
+									class="shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap {tier.class}"
+									title="عدد الطلبات المكتملة السابقة: {tier.count}"
+								>
+									{tier.label} · {prevOrdersLabel(tier.count)}
+								</span>
+							{/if}
+						</div>
+					</div>
+				{/if}
+
+				{#if lockHides(order, 'customerPhone')}
+					{@render lockedLine('phone', LOCK_FILLER.phone)}
+				{:else if order.customerPhone}
 					{@render phoneLine(order.customerPhone, false)}
 				{:else}
 					<div class="row">
@@ -1870,16 +2803,40 @@
 					</div>
 				{/if}
 
-				{#if order.customerPhone2}
+				{#if lockHides(order, 'customerPhone2')}
+					<!-- lockRedacted only names fields that actually held something, so
+					     an order with no second number shows no line here rather than a
+					     blur over nothing. -->
+					{@render lockedLine('phone', LOCK_FILLER.phone)}
+				{:else if order.customerPhone2}
 					{@render phoneLine(order.customerPhone2, true)}
 				{/if}
 
 				<div class="row">
 					<Building2 class="mt-0.5 size-4 shrink-0 text-amber-500" />
-					<span>{order.cityName || '-'}{order.regionName ? ` — ${order.regionName}` : ''}</span>
+					<!-- The city stays legible — it is a province and ships nothing. The
+					     region goes under the same smudge as the address, because it is
+					     the half that finds the door and reads as the address to anyone
+					     scanning the line. Blurred rather than dropped so the line still
+					     says a region EXISTS: an order that simply has none is a real and
+					     different problem (see vagueRegion). -->
+					<span class="flex min-w-0 flex-wrap items-center gap-1">
+						<span>{order.cityName || '-'}</span>
+						{#if lockHides(order, 'regionName')}
+							<span aria-hidden="true">—</span>
+							<span
+								class="pointer-events-none blur-[5px] opacity-70 select-none"
+								aria-hidden="true">{LOCK_FILLER.region}</span
+							>
+						{:else if order.regionName}
+							<span>— {order.regionName}</span>
+						{/if}
+					</span>
 				</div>
 
-				{#if order.fullAddress}
+				{#if lockHides(order, 'fullAddress')}
+					{@render lockedLine('address', LOCK_FILLER.address)}
+				{:else if order.fullAddress}
 					<div class="row">
 						<MapPin class="mt-0.5 size-4 shrink-0 text-amber-500" />
 						<span>{order.fullAddress}</span>
@@ -1889,12 +2846,40 @@
 				<div class="row">
 					<CircleDollarSign class="mt-0.5 size-5 shrink-0 text-emerald-500" />
 					<span class="text-emerald-700 dark:text-emerald-400">
-						<span class="text-xl font-extrabold tabular-nums"
-							><AnimatedNumber value={Number(order.price) || 0} format={formatPrice} duration={500} /></span
-						>
+						{#if priceHidden}
+							<span
+								class="pointer-events-none text-xl font-extrabold tabular-nums opacity-70 blur-[6px] select-none"
+								aria-hidden="true">{LOCK_FILLER.price}</span
+							>
+						{:else}
+							<span class="text-xl font-extrabold tabular-nums"
+								><AnimatedNumber value={Number(order.price) || 0} format={formatPrice} duration={500} /></span
+							>
+						{/if}
 						<span class="text-sm font-semibold">د.ع</span>
 					</span>
 				</div>
+
+				<!-- Prepaid online: the price is a remainder, not the parcel's worth.
+				     Said next to the price, because that is where an operator stops
+				     and wonders whether the order is broken. -->
+				{#if prepaidOnline > 0 && !priceHidden}
+					<div class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-sm">
+						<div class="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-400">
+							<Wallet class="size-4 shrink-0" />
+							مدفوع أونلاين للموزع
+						</div>
+						<div class="mt-1 leading-relaxed text-emerald-900/80 dark:text-emerald-200/80">
+							زبون الموزع دفع له <b class="tabular-nums">{formatPrice(prepaidOnline)}</b> د.ع أونلاين.
+							{#if (Number(order.price) || 0) > 0}
+								المندوب يحصّل <b class="tabular-nums">{formatPrice(order.price)}</b> د.ع فقط — المبلغ صحيح.
+							{:else}
+								لا تحصيل عند التسليم.
+							{/if}
+							ثمن البضاعة يُخصم من رصيد الموزع عند التسليم.
+						</div>
+					</div>
+				{/if}
 
 				{#if order.discountCode}
 					<div class="row">
@@ -1919,7 +2904,13 @@
 
 				<div class="row">
 					<Package class="text-muted-foreground mt-0.5 size-4 shrink-0" />
-					<span>{formatPieces(order.itemsNumber)}</span>
+					{#if lockHides(order, 'itemsNumber')}
+						<span class="pointer-events-none opacity-70 blur-[5px] select-none" aria-hidden="true"
+							>{LOCK_FILLER.pieces}</span
+						>
+					{:else}
+						<span>{formatPieces(order.itemsNumber)}</span>
+					{/if}
 				</div>
 
 				{#if isReturn}
@@ -1931,12 +2922,21 @@
 					<div class="mt-1 rounded-lg border-2 border-orange-500/60 bg-orange-500/10 p-3">
 						<div class="flex flex-wrap items-center gap-2">
 							<span class="text-lg leading-none">🔄</span>
-							<span class="text-sm font-bold text-orange-600 dark:text-orange-400">
-								طلب إرجاع/استبدال
-							</span>
-							<span class="text-muted-foreground text-[11px]">
-								يُرسل إلى الوسيط كـ replacement
-							</span>
+							{#if isExchange}
+								<span class="text-sm font-bold text-orange-600 dark:text-orange-400">
+									طلب إرجاع/استبدال
+								</span>
+								<span class="text-muted-foreground text-[11px]">
+									يُرسل إلى الوسيط كـ replacement
+								</span>
+							{:else}
+								<span class="text-sm font-bold text-orange-600 dark:text-orange-400">
+									راجع من الزبون
+								</span>
+								<span class="text-muted-foreground text-[11px]">
+									الوسيط يُرجع الطرد إلينا{#if order.shipment?.carrierReturnAt} · تحوّل تلقائياً <span dir="ltr">{formatDateTime(order.shipment.carrierReturnAt)}</span>{/if}
+								</span>
+							{/if}
 						</div>
 
 						{#if isLocalOrder}
@@ -1993,21 +2993,36 @@
 						     a parcel back even once it is on our shelf. -->
 						{#if returnClosed}
 							<p class="mt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-								✔ استُلم المرتجع — لا حاجة للمتابعة
+								{#if order.status === 'CANCELLED' && !isExchange}
+									✔ رجع الطرد إلينا — أُلغي الطلب
+								{:else}
+									✔ استُلم المرتجع — لا حاجة للمتابعة
+								{/if}
+								{#if order.shipment?.returnReceivedAt} · <span class="text-muted-foreground text-[11px]" dir="ltr">{formatDateTime(order.shipment.returnReceivedAt)}</span>{/if}
 							</p>
-						{:else if isAdmin}
+							{#if order.shipment?.returnReceivedAt}
+								<button type="button" disabled={returnBusy} onclick={() => void toggleReturnReceived()} class="text-muted-foreground mt-1 text-[11px] underline">تراجع عن الاستلام</button>
+							{/if}
+						{:else}
+							<!-- Nobody has to press anything: confirming the parcel in the
+							     Alwaseet app makes it 17 «تم الارجاع الى التاجر», and the
+							     poller closes the order on that. The button is the fallback
+							     for a carrier that has gone silent (it archives old orders),
+							     and any operator may use it, not just an ADMIN. -->
+							<p class="mt-2 text-xs">
+								يُغلق تلقائياً عند تأكيد استلامه في تطبيق الوسيط
+								<span class="text-muted-foreground">(«تم الارجاع الى التاجر»)</span>
+								{#if isExchange}— ويُنهي المتابعة.{:else}— ويُلغى الطلب. فاتورة الـERP لا تُلغى تلقائياً.{/if}
+							</p>
 							<button
 								type="button"
-								disabled={statusSaving}
-								onclick={() => { haptic(12); void doSetStatus('COMPLETED_MANUAL'); }}
-								class="mt-2.5 inline-flex h-10 items-center gap-1.5 rounded-lg border-2 border-emerald-600/60 bg-emerald-500/15 px-4 text-sm font-bold text-emerald-700 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-400"
+								disabled={returnBusy}
+								onclick={() => { haptic(12); void toggleReturnReceived(); }}
+								class="text-muted-foreground hover:text-foreground mt-1.5 inline-flex items-center gap-1 text-[11px] underline disabled:opacity-50"
 							>
-								<Check class="size-4" />
-								استلم المرتجع
+								<Check class="size-3" />
+								{returnBusy ? '…' : 'وصلنا والوسيط لم يُحدّث؟ أغلقه يدوياً'}
 							</button>
-							<p class="text-muted-foreground mt-1 text-[11px]">
-								يُنهي المتابعة ويُخرجه من قائمة الإرجاع.
-							</p>
 						{/if}
 						{/if}
 
@@ -2082,186 +3097,152 @@
 						<!-- Own-driver delivery. No carrier API, so the operator IS the
 						     tracking system: the card leads with where the parcel is, then
 						     the one move that follows from it. -->
-						<div class="overflow-hidden rounded-2xl border border-cyan-500/40 bg-cyan-500/[0.07]">
-							<!-- Who has it -->
-							<div class="flex items-center gap-3 border-b border-cyan-500/20 p-3">
+						<div class="bg-card overflow-hidden rounded-2xl border shadow-xs">
+							<!-- Who has it, where it is, and the three ways to reach them.
+							     The name sits beside the buttons, so a WhatsApp icon here
+							     cannot be mistaken for another driver's. -->
+							<div class="flex items-center gap-2.5 p-3">
 								{#if driverAvatarBroken}
-									<div class="flex size-12 shrink-0 items-center justify-center rounded-full bg-cyan-600 text-lg text-white dark:bg-cyan-500">
+									<div class="flex size-10 shrink-0 items-center justify-center rounded-full bg-cyan-600 text-base text-white dark:bg-cyan-500">
 										🏍️
 									</div>
 								{:else}
 									<img
 										src={driverAvatar(order.shipment?.localDriverName, order.shipment?.localDriverId)}
 										alt=""
-										class="bg-muted size-12 shrink-0 rounded-full ring-2 ring-cyan-500/40"
+										class="bg-muted size-10 shrink-0 rounded-full ring-2 ring-cyan-500/30"
 										onerror={() => (driverAvatarBroken = true)}
 									/>
 								{/if}
 								<div class="min-w-0 flex-1">
-									<div class="text-[11px] font-bold text-cyan-700 dark:text-cyan-300">مندوب محلي</div>
-									<div class="truncate text-base font-black">
+									<div class="text-muted-foreground text-[10px] font-bold">مندوب محلي</div>
+									<div class="truncate text-sm font-black">
 										{order.shipment?.localDriverName || 'مندوب'}
 									</div>
 								</div>
 								{#if order.shipment?.localDriverPhone}
-									<a
-										href="tel:{order.shipment.localDriverPhone}"
-										class="apple-press flex size-10 shrink-0 items-center justify-center rounded-xl bg-cyan-600 text-white dark:bg-cyan-500"
-										aria-label="اتصال بالمندوب"
-									>
-										<Phone class="size-4" />
-									</a>
+									<div class="flex shrink-0 items-center gap-1">
+										<a
+											href={whatsappHref(order.shipment.localDriverPhone)}
+											target="_blank"
+											rel="noopener"
+											class="apple-press flex size-8 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400"
+											aria-label="واتساب {order.shipment?.localDriverName || 'المندوب'}"
+											title="واتساب {order.shipment?.localDriverName || 'المندوب'}"
+										>
+											<WhatsAppIcon class="size-4" />
+										</a>
+										<a
+											href="tel:{order.shipment.localDriverPhone}"
+											class="apple-press flex size-8 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300"
+											aria-label="اتصال بالمندوب"
+											title="اتصال"
+										>
+											<Phone class="size-3.5" />
+										</a>
+										<button
+											type="button"
+											class="apple-press flex size-8 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-400"
+											disabled={paging}
+											onclick={() => void pageDriver()}
+											aria-label="استدعاء المندوب"
+											title="استدعاء"
+										>
+											<BellRing class="size-3.5 {paging ? 'animate-pulse' : ''}" />
+										</button>
+									</div>
 								{/if}
 							</div>
 
-							{#if order.shipment?.localDriverPhone}
-								<!-- Named on purpose: at the counter the operator is picking one
-								     driver out of six, and «واتساب حسام» is unmistakable where a
-								     bare icon is not. -->
-								<div class="mx-3 mt-2.5 flex items-center gap-2">
-									<a
-										href={whatsappHref(order.shipment.localDriverPhone)}
-										target="_blank"
-										rel="noopener"
-										class="apple-press flex flex-1 items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 py-2.5 text-sm font-black text-emerald-700 dark:text-emerald-300"
-									>
-										<WhatsAppIcon class="size-5" />
-										واتساب {order.shipment?.localDriverName || 'المندوب'}
-									</a>
-									<button
-										type="button"
-										class="apple-press flex items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3 py-2.5 text-sm font-black text-amber-700 dark:text-amber-300"
-										disabled={paging}
-										onclick={() => void pageDriver()}
-									>
-										<BellRing class="size-4" />
-										{paging ? '…' : 'استدعاء'}
-									</button>
-								</div>
-							{/if}
-
-							<!-- Where it is -->
-							<div class="flex items-center justify-between gap-3 px-3 py-2.5">
-								<span
-									class="rounded-full px-3 py-1 text-sm font-black ring-1 ring-inset {localFlow.tone}"
-								>
+							<!-- Where the parcel is, with the corrections and the customer's
+							     page tucked at the end of the same line. -->
+							<div class="flex items-center gap-1.5 px-3 pb-2.5">
+								<span class="min-w-0 truncate rounded-full px-2 py-0.5 text-[11px] font-black ring-1 ring-inset {localFlow.tone}">
 									{localStageName || 'لم تُحدَّد الحالة'}
 								</span>
 								{#if order.shipment?.alwaseetStatusAt}
-									<span class="text-muted-foreground text-xs font-bold">
+									<span class="text-muted-foreground shrink-0 text-[10px] font-bold">
 										{formatStockRelative(order.shipment.alwaseetStatusAt)}
 									</span>
 								{/if}
+								<span class="flex-1"></span>
+								<button
+									type="button"
+									class="text-muted-foreground hover:text-foreground flex shrink-0 items-center gap-0.5 rounded-md px-1 py-0.5 text-[11px] font-bold"
+									aria-expanded={localMoreOpen}
+									onclick={() => (localMoreOpen = !localMoreOpen)}
+								>
+									تغيير
+									<ChevronDown class="size-3 transition-transform duration-200 {localMoreOpen ? 'rotate-180' : ''}" />
+								</button>
+								{#if order.shipment?.trackingToken}
+									<button
+										type="button"
+										class="text-muted-foreground hover:text-foreground grid size-6 shrink-0 place-items-center rounded-md"
+										onclick={openTracking}
+										aria-label="صفحة تتبع الزبون"
+										title="صفحة تتبع الزبون"
+									>
+										<LinkIcon class="size-3.5" />
+									</button>
+								{/if}
 							</div>
-
-							<!-- The money on THIS parcel: what the driver collects, what they
-							     keep, what comes back to us. -->
-							<div class="mx-3 mb-2.5 grid grid-cols-3 gap-px overflow-hidden rounded-xl bg-cyan-500/20 text-center">
-								<div class="bg-card/70 px-2 py-2">
-									<div class="text-muted-foreground text-[10px] font-bold">يحصّل</div>
-									<div class="text-sm font-black tabular-nums">{formatPrice(order.price)}</div>
+							{#if localMoreOpen}
+								<div class="grid grid-cols-2 gap-1.5 px-3 pb-3">
+									{#each localOtherStages as st (st.key)}
+										<Button
+											size="sm"
+											variant="outline"
+											class="h-8 text-[11px] font-bold"
+											disabled={localBusy}
+											onclick={() => void doLocalStatus(st.key)}
+										>
+											{st.label}
+										</Button>
+									{/each}
 								</div>
-								<div class="bg-card/70 px-2 py-2">
-									<div class="text-muted-foreground text-[10px] font-bold">أجوره</div>
-									<div class="text-sm font-black tabular-nums">{formatPrice(localFee)}</div>
-								</div>
-								<div class="bg-card/70 px-2 py-2">
-									<div class="text-muted-foreground text-[10px] font-bold">يرجع لنا</div>
-									<div class="text-sm font-black tabular-nums text-cyan-700 dark:text-cyan-300">
-										{formatPrice(localNet)}
-									</div>
-								</div>
-							</div>
+							{/if}
 
 							<!-- The one move that follows from the stage above -->
-							<div class="space-y-2 px-3 pb-3">
-								{#if localFlow.next}
+							{#if localFlow.next}
+								<div class="px-3 pb-3">
 									<Button
-										class="h-12 w-full bg-cyan-600 text-base font-black text-white hover:bg-cyan-700"
+										class="h-10 w-full bg-cyan-600 text-sm font-black text-white hover:bg-cyan-700"
 										disabled={localBusy}
 										onclick={() => void doLocalStatus(localFlow.next!.key)}
 									>
 										{localBusy ? '…' : localFlow.next.label}
 									</Button>
-								{:else if localDelivered}
-									<div class="rounded-xl bg-emerald-500/15 py-2 text-center text-sm font-black text-emerald-700 dark:text-emerald-300">
-										تم التسليم ✓
-									</div>
-								{/if}
+								</div>
+							{/if}
 
+							<!-- The money on THIS parcel, as one line: what comes back to us,
+							     and how — what they collect less what they keep. -->
+							<div class="flex items-center justify-between gap-2 border-t px-3 py-2.5">
+								<div class="min-w-0">
+									<div class="flex items-baseline gap-1.5">
+										<span class="text-muted-foreground text-[11px] font-bold">يرجع لنا</span>
+										<span class="text-sm font-black tabular-nums text-cyan-700 dark:text-cyan-300">{formatPrice(localNet)} <span class="text-[10px] font-bold">د.ع</span></span>
+									</div>
+									<div class="text-muted-foreground text-[10px] font-semibold tabular-nums">
+										يحصّل {formatPrice(order.price)} · أجوره {formatPrice(localFee)}
+									</div>
+								</div>
 								{#if canSettleOrder}
 									<button
 										type="button"
-										class="apple-press flex w-full items-center justify-between gap-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-2.5 text-start"
+										class="apple-press shrink-0 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-cyan-700 dark:bg-cyan-500"
 										disabled={settling}
+										title={driverOwed === null ? 'استلام مبلغ هذا الطلب' : `بذمة المندوب كاملاً: ${formatPrice(driverOwed)} د.ع`}
 										onclick={() => {
 											haptic(12);
 											settleConfirmOpen = true;
 										}}
 									>
-										<span class="flex flex-col text-start">
-											<span class="text-xs font-bold text-cyan-800 dark:text-cyan-200">
-												استلام مبلغ هذا الطلب
-											</span>
-											<!-- The driver's whole book stays visible, but only as context. -->
-											<span class="text-[10px] font-bold text-cyan-800/70 dark:text-cyan-200/70">
-												{driverOwed === null
-													? 'من المندوب'
-													: `بذمة المندوب كاملاً: ${formatPrice(driverOwed)} د.ع`}
-											</span>
-										</span>
-										<span class="flex items-center gap-2">
-											<span class="text-sm font-black tabular-nums">{formatPrice(localNet)} د.ع</span>
-											<span class="rounded-lg bg-cyan-600 px-2 py-1 text-[11px] font-bold text-white dark:bg-cyan-500">
-												{settling ? '…' : 'تسوية'}
-											</span>
-										</span>
+										{settling ? '…' : 'تسوية'}
 									</button>
 								{:else if orderSettled}
-									<div class="text-muted-foreground text-center text-[11px] font-bold">
-										تمت تسوية مبلغ هذا الطلب
-									</div>
-								{:else if driverOwed !== null && driverOwed > 0}
-									<div class="text-muted-foreground text-center text-[11px] font-bold">
-										بذمة المندوب {formatPrice(driverOwed)} د.ع
-									</div>
-								{/if}
-
-								<!-- Corrections, not the path: folded until asked for. -->
-								<button
-									type="button"
-									class="apple-press text-muted-foreground flex w-full items-center justify-center gap-1 py-1 text-xs font-bold"
-									onclick={() => (localMoreOpen = !localMoreOpen)}
-								>
-									<ChevronDown
-										class="size-3.5 transition-transform duration-200 {localMoreOpen ? '' : '-rotate-90'}"
-									/>
-									تغيير الحالة يدوياً
-								</button>
-								{#if localMoreOpen}
-									<div class="grid grid-cols-2 gap-2">
-										{#each localOtherStages as st (st.key)}
-											<Button
-												size="sm"
-												variant="outline"
-												class="h-10 text-xs font-bold"
-												disabled={localBusy}
-												onclick={() => void doLocalStatus(st.key)}
-											>
-												{st.label}
-											</Button>
-										{/each}
-									</div>
-								{/if}
-
-								{#if order.shipment?.trackingToken}
-									<button
-										type="button"
-										class="flex w-full items-center justify-center gap-1.5 text-xs font-bold text-cyan-700 underline underline-offset-2 dark:text-cyan-300"
-										onclick={openTracking}
-									>
-										<LinkIcon class="size-3.5" /> صفحة تتبع الزبون
-									</button>
+									<span class="shrink-0 text-[11px] font-bold text-emerald-600 dark:text-emerald-400">تمت التسوية ✓</span>
 								{/if}
 							</div>
 						</div>
@@ -2332,12 +3313,14 @@
 				<!-- end order details column -->
 
 				<!-- Products column (left at lg+). Frosted-glass panel on mobile and desktop. -->
-				<div class="rounded-2xl border border-border/60 bg-card/65 p-4 shadow-lg ring-1 ring-white/15 ring-inset backdrop-blur-xl backdrop-saturate-200">
+				<div class="order-surface rounded-2xl border border-border/60 bg-card/95 dark:bg-card/65 p-4 shadow-lg ring-1 ring-white/15 ring-inset dark:backdrop-blur-xl dark:backdrop-saturate-200">
 				{#if order.items && order.items.length > 0}
 					<div class="flex items-center justify-between gap-2">
 						<div class="flex items-center gap-2 text-sm font-bold">
 							<Box class="size-4" /> المنتجات ({order.items.length})
+							{#if linesPinned}<Pin class="size-3 text-muted-foreground" aria-label="التفاصيل مثبّتة" />{/if}
 						</div>
+						{#if !itemsHidden}
 						<button
 							type="button"
 							onclick={() => loadStock(true)}
@@ -2358,6 +3341,7 @@
 								<Warehouse class="size-3.5" /> تحقق من المخزون
 							{/if}
 						</button>
+						{/if}
 					</div>
 
 					{#if stockError}
@@ -2369,44 +3353,30 @@
 
 					<!-- Past orders skip the automatic check, so say so where it is actually
 					     readable — a title tooltip never appears on the phones ops runs on. -->
-					{#if !stockAuto && !stockCheckedAt && !stockLoading}
+					{#if !stockAuto && !stockCheckedAt && !stockLoading && !itemsHidden}
 						<div class="text-muted-foreground mt-2 text-[11px]">
 							طلب سابق — لم يتم فحص المخزون تلقائياً
 						</div>
 					{/if}
 
-					<!-- Which single warehouse can ship the whole order. A recommendation
-					     only: nothing here changes the order, the operator decides. -->
-					<!-- Placeholder for the shipping suggestion while the ERP is being
-					     read. Same height and shape as the real strip, so the items list
-					     below it does not shift when the answer arrives. -->
-					{#if stockLoading}
-						<div class="mt-2 rounded-md border px-2.5 py-2">
-							<div class="flex items-center gap-1.5">
-								<Warehouse class="text-muted-foreground/50 size-3.5 shrink-0" />
-								<span class="wave inline-block h-3.5 w-40 rounded"></span>
-								<span class="wave inline-block h-[19px] w-24 rounded-md" style="animation-delay:160ms"></span>
-							</div>
+					{#if (stockScheduled || stockLoading) && !stockSuggestion}
+						<div aria-hidden="true" class="mt-2 flex min-h-9 flex-wrap items-center gap-3 border-t border-border/60 pt-2">
+							<span class="h-2 w-24 rounded-sm bg-muted-foreground/15"></span>
+							<span class="h-2 w-20 rounded-sm bg-muted-foreground/10"></span>
 						</div>
 					{/if}
 
-					{#if stockSuggestion && !stockLoading}
+					{#if stockSuggestion}
 						{#if stockSuggestion.suggested}
-							<!-- Every warehouse that could ship the whole order, on one line.
-							     They are alternatives, so none is ranked above the others here. -->
-							<div class="mt-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-xs text-emerald-700 dark:text-emerald-400">
-								<div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 font-bold">
-									<Warehouse class="size-3.5 shrink-0" />
-									<span>بالإمكان شحن الطلب كاملاً من:</span>
+							<div class="mt-2 border-t border-border/60 pt-2 text-xs">
+								<div class="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1">
+									<span class="text-muted-foreground">شحن الطلب كاملاً من</span>
 									{#each sortByBranch(stockSuggestion.coveredBy, (n) => n) as name, i (name)}
-										{#if i > 0}<span class="font-normal opacity-70">أو</span>{/if}
-										<span
-											class={cn(
-												'rounded-md px-1.5 py-0.5 text-[11px] font-bold',
-												branchStyle(name).pill
-											)}
-										>
-											{branchStyle(name).label}
+										{@const branch = branchStyle(name)}
+										<span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+											{#if i > 0}<span class="me-1 text-muted-foreground">أو</span>{/if}
+											<span aria-hidden="true" class="h-1 w-3 rounded-sm {branch.dash}"></span>
+											<span class="font-semibold">{branch.label}</span>
 										</span>
 									{/each}
 								</div>
@@ -2418,14 +3388,17 @@
 								{/if}
 							</div>
 						{:else if stockSuggestion.perBranch.length}
-							<div class="mt-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-700 dark:text-rose-400">
+							<div class="mt-2 border-t border-border/60 pt-2 text-xs text-foreground">
 								<div class="flex items-center gap-1.5 font-bold">
 									<AlertTriangle class="size-3.5 shrink-0" />
-									لا يوجد مستودع واحد يغطي الطلب — يحتاج الى مناقلة مخزنية
+									الطلب يحتاج إلى مناقلة مخزنية
 								</div>
-								<div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 opacity-90">
+								<div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
 									{#each sortByBranch(stockSuggestion.perBranch, (b) => b.name) as b (b.name)}
-										<span>{branchStyle(b.name).label}: {b.covers}/{b.of}</span>
+										<span class="inline-flex items-center gap-1.5">
+											<span aria-hidden="true" class="h-1 w-3 rounded-sm {branchStyle(b.name).dash}"></span>
+											{branchStyle(b.name).label} <bdi class="font-semibold tabular-nums">{b.covers}/{b.of}</bdi>
+										</span>
 									{/each}
 								</div>
 							</div>
@@ -2434,6 +3407,33 @@
 
 					<ul class="mt-2 space-y-3">
 						{#each order.items as item, i (i)}
+							{#if item.redacted}
+								<!-- A line withheld by a foreign lock: one blurred row per real
+								     line, drawn over filler — nothing real reached the browser. -->
+								<li class="bg-muted/40 ring-border/60 rounded-md p-2 text-sm ring-1">
+									<div class="flex items-center gap-3">
+										<div class="bg-muted flex size-14 shrink-0 items-center justify-center rounded-md">
+											<Lock class="size-5 text-slate-400" />
+										</div>
+										<div
+											class="pointer-events-none min-w-0 flex-1 opacity-70 blur-[5px] select-none"
+											aria-hidden="true"
+										>
+											<div class="font-semibold">{LOCK_FILLER.itemName}</div>
+											<div class="text-muted-foreground text-xs">{LOCK_FILLER.itemSku}</div>
+										</div>
+										<div
+											class="pointer-events-none shrink-0 text-right opacity-70 blur-[5px] select-none"
+											aria-hidden="true"
+										>
+											<div class="text-base font-extrabold tabular-nums leading-none">×0</div>
+											<div class="mt-1 text-sm font-bold tabular-nums whitespace-nowrap">
+												{LOCK_FILLER.price} د.ع
+											</div>
+										</div>
+									</div>
+								</li>
+							{:else}
 							{@const unit = Number(item.unitPrice) || 0}
 							{@const qty = Number(item.quantity) || 1}
 							{@const lineTotal = unit * qty}
@@ -2442,22 +3442,41 @@
 							{@const st = item.sku ? stock[item.sku] : undefined}
 							<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 							<li
-								class="bg-muted/40 ring-border/60 rounded-md p-2 text-sm ring-1 transition-colors"
-								class:cursor-zoom-in={!!imgSrc}
-								class:active:bg-muted={!!imgSrc}
-								onclick={(e) => imgSrc && openViewer(e, imgSrc)}
+								class="bg-muted/40 ring-border/60 cursor-pointer rounded-md p-2 text-sm ring-1"
+								class:reveal-numbers={animateDetails}
+								onclick={toggleLinePin}
+								onpointerenter={(e) => e.pointerType === 'mouse' && linesShow(true)}
+								onpointerleave={(e) => e.pointerType === 'mouse' && linesHideSoon()}
 							>
 								<div class="flex items-center gap-3">
 									<div class="bg-muted flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md">
 										{#if imgSrc}
-											<img src={imgSrc} alt="" class="size-full object-cover" />
+											<button
+												type="button"
+												class="size-full cursor-zoom-in rounded-md focus-visible:ring-2 focus-visible:ring-inset"
+												aria-label={`تكبير صورة ${item.name || item.sku || 'المنتج'}`}
+												onclick={(e) => {
+													e.stopPropagation();
+													openViewer(e, imgSrc);
+												}}
+											>
+												<img src={imgSrc} alt="" loading="lazy" decoding="async" class="size-full object-cover" />
+											</button>
 										{:else}
 											<Package class="text-muted-foreground size-6" />
 										{/if}
 									</div>
 									<div class="min-w-0 flex-1">
 										<div class="flex items-center gap-1">
-											<span class="font-semibold">{item.name || item.sku || '-'}</span>
+											<button
+												type="button"
+												class="rounded-sm text-start font-semibold focus-visible:ring-2"
+												aria-pressed={linesPinned}
+												aria-expanded={linesOpen}
+												title={linesPinned ? 'إلغاء تثبيت تفاصيل المنتجات' : 'تثبيت تفاصيل المنتجات'}
+												onfocus={(e) => { if (e.currentTarget.matches(':focus-visible')) linesShow(false); }}
+												onblur={linesHideSoon}
+											>{item.name || item.sku || '-'}</button>
 											{#if free}
 												<Gift class="size-3.5 text-emerald-500" />
 											{/if}
@@ -2467,16 +3486,17 @@
 										{/if}
 									</div>
 									<!-- The line total is the number the operator reconciles against the
-									     order total, so it carries the weight; the unit price stays under
-									     it and only when the quantity makes the two differ. -->
+									     order total, so it carries the weight; the unit price unfolds under
+									     it with the line (hover, or a tap), and only when the quantity
+									     makes the two differ. -->
 									<div class="shrink-0 text-right">
 										<div class="text-base font-extrabold tabular-nums leading-none">×{qty}</div>
 										<div class="mt-1 text-sm font-bold tabular-nums whitespace-nowrap">
 											<AnimatedNumber value={lineTotal} format={formatPrice} duration={500} /> د.ع
 										</div>
-										{#if qty > 1}
-											<div class="text-muted-foreground text-[11px] font-medium tabular-nums whitespace-nowrap">
-												<AnimatedNumber value={unit} format={formatPrice} duration={500} /> × {qty}
+										{#if qty > 1 && linesOpen}
+											<div class="stock-number text-muted-foreground text-[11px] tabular-nums whitespace-nowrap">
+												{formatPrice(unit)} × {qty}
 											</div>
 										{/if}
 									</div>
@@ -2487,32 +3507,13 @@
 								{#if item.sku}
 									{#if st?.found}
 										<div class="mt-1.5 ms-[4.25rem] flex flex-wrap items-center gap-1.5">
-											{#each sortByBranch(st.branches ?? [], (b) => b.name) as branch (branch.name)}
-												<!-- The branch keeps its own colour so it stays recognisable
-												     down the list; an empty branch is dimmed, not recoloured.
-												     branch.qty is already sellable (showroom/demo units already
-												     subtracted, Genelog/backend/app/models/product_showroom_unit.py) —
-												     branch.unsellable, present only when a deduction applied, is
-												     shown alongside so the operator sees why the number is lower
-												     than the ERP's raw count. -->
-												<span
-													class={cn(
-														'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold',
-														branch.qty > 0
-															? branchStyle(branch.name).chip
-															: 'border-muted-foreground/25 text-muted-foreground opacity-60'
-													)}
-													title={branch.unsellable
-														? `${branch.rawQty} في الـ ERP — ${branch.unsellable} غير قابل للبيع (عرض/تالف)`
-														: undefined}
-												>
-													{branchStyle(branch.name).label}
-													<span class="font-mono">{branch.qty}</span>
-													{#if branch.unsellable}
-														<span class="font-mono font-normal opacity-70">(−{branch.unsellable})</span>
-													{/if}
-												</span>
-											{/each}
+											<!-- Folded to coloured bars until hovered or tapped; see
+											     StockPills. branch.qty is already sellable (showroom/demo
+											     units subtracted); the unsellable count rides in the pill. -->
+											<StockPills
+												branches={sortByBranch(st.branches ?? [], (b) => b.name)}
+												open={linesOpen}
+											/>
 											<!-- No running total: the per-branch numbers ARE the answer. Only a
 											     shortfall earns a chip, because that one changes what the
 											     operator does next. -->
@@ -2541,36 +3542,38 @@
 											<AlertTriangle class="size-3 shrink-0 text-amber-500" />
 											{st.error ?? 'لا توجد بيانات مخزون'}
 										</div>
-									{:else if stockLoading}
-										<!-- Skeletons shaped like the chips that will replace them, so the
-										     row does not jump when the numbers land. Widths are staggered
-										     per item to read as content rather than a progress bar. -->
-										<div class="mt-1.5 ms-[4.25rem] flex flex-wrap items-center gap-1.5">
-											{#each [72, 64, 56] as w, k (k)}
-												<span
-													class="wave inline-block h-[19px] rounded-md"
-													style="width:{w - (i % 3) * 6}px; animation-delay:{k * 140}ms"
-												></span>
-											{/each}
+									{:else if stockScheduled || stockLoading}
+										<div class="mt-1.5 ms-[4.25rem] flex items-center">
+											<StockPills loading />
 										</div>
 									{/if}
 								{/if}
 							</li>
+							{/if}
 						{/each}
 						</ul>
 
-					<!-- The lines' own arithmetic, closed off against the order total. -->
-					<div class="mt-2 space-y-1 border-t pt-2">
-						<div class="flex items-center justify-between gap-2 text-sm">
+					<!-- The lines' own arithmetic, closed off against the order total.
+					     Each line in a box of its own (2026-11-17): label and figure sit
+					     at opposite ends of a wide card, and without the box the eye
+					     could pair a label with the figure of the line below it. -->
+					<div class="mt-2 space-y-1.5 border-t pt-2">
+						<div class="flex items-center justify-between gap-2 text-sm rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
 							<span class="font-semibold text-muted-foreground">
-								{splitLedger ? 'مجموع المنتجات (جملة)' : 'مجموع المنتجات'}
+								{splitLedger ? 'مجموع المنتجات (جملة)' : onAccount ? 'على حساب الموزع — شهري' : 'مجموع المنتجات'}
 							</span>
 							<span class="font-extrabold tabular-nums">
-								<AnimatedNumber value={itemsSubtotal} format={formatPrice} duration={500} /> د.ع
+								{#if itemsHidden}
+									<span class="pointer-events-none opacity-70 blur-[5px] select-none" aria-hidden="true"
+										>{LOCK_FILLER.price}</span
+									>
+								{:else}
+									<AnimatedNumber value={itemsSubtotal} format={formatPrice} duration={500} />
+								{/if} د.ع
 							</span>
 						</div>
-						{#if discountSaved > 0 && !splitLedger}
-							<div class="flex items-center justify-between gap-2 text-xs">
+						{#if discountSaved > 0 && !splitLedger && !onAccount}
+							<div class="flex items-center justify-between gap-2 text-xs rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
 								<span class="flex min-w-0 items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
 									<Tag class="size-3 shrink-0" />
 									<span class="truncate">{formatDiscountLabel(order.discountCode, null) || 'خصم'}</span>
@@ -2583,15 +3586,30 @@
 						<!-- Prepaid: the driver collects nothing. Said plainly, because the
 						     alternative is a total of 0 that reads as a missing price and
 						     invites an operator to type one in. -->
-						{#if noCollection}
-							<div class="flex items-center justify-between gap-2 text-xs">
+						{#if priceHidden}
+							<!-- Nothing between the subtotal and the total: every line here is
+							     the order total minus something, and the total is withheld.
+							     Computing one against a missing price would print a
+							     delivery figure that is simply the subtotal negated. -->
+						{:else if noCollection}
+							<div class="flex items-center justify-between gap-2 text-xs rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
 								<span class="flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
 									<Wallet class="size-3 shrink-0" />
 									مدفوع مسبقاً — لا تحصيل عند التسليم
 								</span>
 							</div>
-						{:else if itemsResidual !== 0 && !splitLedger}
-							<div class="flex items-center justify-between gap-2 text-xs">
+						{:else if prepaidOnline > 0}
+							<div class="flex items-center justify-between gap-2 text-xs rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
+								<span class="flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+									<Wallet class="size-3 shrink-0" />
+									دفعه زبون الموزع أونلاين
+								</span>
+								<span class="font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+									{formatPrice(prepaidOnline)} د.ع
+								</span>
+							</div>
+						{:else if itemsResidual !== 0 && !splitLedger && !onAccount}
+							<div class="flex items-center justify-between gap-2 text-xs rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
 								<span class="text-muted-foreground font-medium">
 									{itemsResidual > 0 ? 'توصيل / فرق' : 'فرق'}
 								</span>
@@ -2607,7 +3625,7 @@
 						<!-- The storefront waived delivery: the total is short on purpose, and
 						     this is the line where that would otherwise look like an error. -->
 						{#if order.freeDelivery}
-							<div class="flex items-center justify-between gap-2 text-xs">
+							<div class="flex items-center justify-between gap-2 text-xs rounded-lg bg-secondary/55 px-2.5 py-1.5 ring-1 ring-border/40 ring-inset dark:bg-white/[0.04]">
 								<span class="flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
 									<Truck class="size-3 shrink-0" />
 									توصيل مجاني — من المتجر
@@ -2615,35 +3633,104 @@
 								<span class="font-bold tabular-nums text-emerald-700 dark:text-emerald-400">0 د.ع</span>
 							</div>
 						{/if}
-						<div class="flex items-center justify-between gap-2 text-sm">
+						<div class="flex items-center justify-between gap-2 rounded-lg bg-emerald-500/10 px-2.5 py-2 text-sm ring-1 ring-emerald-500/25 ring-inset">
 							<span class="font-semibold text-muted-foreground">
-								{splitLedger ? 'يُحصّل من زبون الموزع' : 'المجموع الكلي'}
+								{splitLedger ? 'يُحصّل من زبون الموزع' : onAccount ? 'يُحصّل: التوصيل فقط' : 'المجموع الكلي'}
 							</span>
 							<span class="font-black tabular-nums text-emerald-700 dark:text-emerald-400">
-								<AnimatedNumber
-									value={Number(order.price) || 0}
-									format={formatPrice}
-									duration={500}
-								/> د.ع
+								{#if priceHidden}
+									<span class="pointer-events-none opacity-70 blur-[5px] select-none" aria-hidden="true"
+										>{LOCK_FILLER.price}</span
+									>
+								{:else}
+									<AnimatedNumber
+										value={Number(order.price) || 0}
+										format={formatPrice}
+										duration={500}
+									/>
+								{/if} د.ع
 							</span>
 						</div>
 						<!-- Said once, here, so nobody spends a minute trying to make the two
 						     numbers meet. -->
-						{#if splitLedger}
+						{#if onAccount}
+							<p class="text-muted-foreground pt-0.5 text-[11px] leading-snug">
+								البضاعة على حساب {order.erpCustomerName || 'الموزع'} في الـERP وتُسدّد شهرياً — المندوب يحصّل أجرة التوصيل فقط.
+							</p>
+						{:else if splitLedger}
 							<p class="text-muted-foreground pt-0.5 text-[11px] leading-snug">
 								سعر الجملة هو ما يُحاسب عليه الموزع (فاتورة الـERP)، والمبلغ المُحصّل هو سعر الموزع لزبونه — الفرق ربح الموزع، لا توصيل.
 							</p>
 						{/if}
+						<!-- The ERP invoice disagrees with these lines (GET /:id/erp-check):
+						     changed by hand in the ERP, or a line never reached it. The two
+						     figures, then the lines that differ — enough to fix it there. -->
+						{#if erpCheck?.state === 'MISMATCH' && erpCheck.invoice}
+							<div class="rounded-lg border border-rose-500/40 bg-rose-500/[0.06] px-2.5 py-2 text-xs" role="alert">
+								<div class="flex items-center justify-between gap-2">
+									<span class="flex min-w-0 items-center gap-1.5 font-bold text-rose-700 dark:text-rose-300">
+										<AlertTriangle class="size-3.5 shrink-0" />
+										<span class="truncate">فاتورة الـERP لا تطابق الطلب</span>
+									</span>
+									{#if erpCheck.invoice.url}
+										<a
+											href={erpCheck.invoice.url}
+											target="_blank"
+											rel="noopener noreferrer"
+											class="shrink-0 font-semibold text-rose-700 underline underline-offset-2 dark:text-rose-300"
+										>
+											افتح الفاتورة
+										</a>
+									{/if}
+								</div>
+								<dl class="mt-1.5 grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 tabular-nums">
+									<dt class="text-muted-foreground">فاتورة الـERP {erpCheck.invoice.serial ?? ''}</dt>
+									<dd class="text-end font-bold">{formatPrice(erpCheck.invoice.total)} د.ع</dd>
+									<dt class="text-muted-foreground">الطلب (المنتجات − الخصم)</dt>
+									<dd class="text-end font-bold">{formatPrice(erpCheck.expected ?? 0)} د.ع</dd>
+								</dl>
+								{#if erpCheck.diffs?.length}
+									<ul class="mt-1.5 space-y-0.5 border-t border-rose-500/20 pt-1.5">
+										{#each erpCheck.diffs as d (d.sku + d.name)}
+											<li class="flex items-baseline justify-between gap-2">
+												<span class="min-w-0 truncate font-semibold" dir="ltr">{d.sku || d.name}</span>
+												<span class="text-muted-foreground shrink-0 tabular-nums">
+													الطلب {erpSide(d.order)} · الفاتورة {erpSide(d.erp)}
+												</span>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</div>
+						{/if}
 					</div>
 
-					{#if stockCheckedAt && !stockLoading}
-						<div class="text-muted-foreground mt-2 flex items-center gap-1.5 text-xs font-medium">
-							<span>آخر تحقق من المخزون:</span>
-							<span class="inline-flex items-center rounded-md bg-secondary/80 px-2 py-0.5 font-bold text-foreground ring-1 ring-border/50">
-								{formatStockRelative(stockCheckedAt, nowMs)}
-							</span>
+				{:else}
+					<!-- No lines: say so, instead of an empty card between the details
+					     and the chat. An order like this still ships (packing offers
+					     «إرسال بدون منتجات»), but it has nothing to invoice or reconcile
+					     against, so adding them is the one useful move. -->
+					<div class="flex h-full min-h-40 flex-col items-center justify-center gap-2 py-4 text-center">
+						<div class="bg-muted text-muted-foreground grid size-11 place-items-center rounded-2xl">
+							<PackageOpen class="size-5" />
 						</div>
-					{/if}
+						<div>
+							<p class="text-sm font-bold">لا منتجات في هذا الطلب</p>
+							<p class="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+								لا أصناف للمخزون ولا لفاتورة الـERP.
+							</p>
+						</div>
+						{#if auth.user?.role !== 'VIEWER' && !lockedOther}
+							<Button
+								variant="outline"
+								size="sm"
+								class="apple-press mt-1 h-8 gap-1.5 rounded-lg text-xs font-bold"
+								onclick={() => { haptic(12); editOpen = true; }}
+							>
+								<Plus class="size-3.5" /> إضافة منتجات
+							</Button>
+						{/if}
+					</div>
 				{/if}
 				</div>
 				<!-- end products column -->
@@ -2655,185 +3742,15 @@
 				     because a column has the height to spend. -->
 				{#if order?.id}
 					<div class="lg:col-span-2 xl:col-span-1">
-						<OrderThread submissionId={order.id} heightClass="max-h-44 xl:max-h-[30rem]" />
+						<OrderThread
+							submissionId={order.id}
+							heightClass="max-h-44 xl:max-h-[30rem]"
+							onPointInvoice={canLinkInvoice && !lockedOther ? pointAtInvoice : undefined}
+						/>
 					</div>
 				{/if}
 				</div>
 				<!-- end column split -->
-
-				<!-- ERP invoice (background job) progress -->
-				{#if erpStatus}
-					<Separator class="my-3" />
-					<div bind:this={erpStripEl}></div>
-					{#if erpStatus === 'QUEUED' || erpStatus === 'PROCESSING'}
-						<div class="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2.5 text-sm text-blue-700 dark:text-blue-400">
-							<Loader2 class="size-4 animate-spin" />
-							<span class="font-semibold">جاري إنشاء فاتورة ERP في الخلفية…</span>
-						</div>
-					{:else if erpStatus === 'SUCCESS' || erpStatus === 'SETTLED'}
-						<button
-							type="button"
-							onclick={openErpInvoice}
-							class="flex w-full items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm font-semibold text-emerald-700 active:opacity-90 dark:text-emerald-400"
-						>
-							<Receipt class="size-4 shrink-0" />
-							<span class="min-w-0 flex-1 text-right">فاتورة ERP جاهزة — فتح</span>
-							<!-- Only SETTLED proves the print page was opened and the ERP
-							     posted the invoice. A plain SUCCESS had nothing to settle, or
-							     predates auto-settling — so it must not make this claim. -->
-							{#if erpStatus === 'SETTLED'}
-								<span class="shrink-0 rounded-md bg-emerald-600 px-1.5 py-0.5 text-[11px] font-bold text-white dark:bg-emerald-500">
-									تم ترحيلها تلقائياً
-								</span>
-							{/if}
-						</button>
-					{:else if erpStatus === 'PARTIAL'}
-						<!-- The invoice EXISTS but carries no line items. Amber, not red:
-						     red reads as "nothing happened", and something did — there is a
-						     live empty invoice that has to be filled or voided. No retry
-						     button here on purpose: re-running creation would make a second
-						     invoice, since nothing keys on the reference. -->
-						<button
-							type="button"
-							onclick={openErpInvoice}
-							class="flex w-full items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-sm font-semibold text-amber-700 active:opacity-90 dark:text-amber-400"
-						>
-							<AlertTriangle class="size-4 shrink-0" />
-							<span class="min-w-0 flex-1 text-right">فاتورة أُنشئت بدون أصناف — الفاتورة فارغة</span>
-							<Receipt class="size-4 shrink-0" />
-						</button>
-					{:else if erpStatus === 'UNSETTLED'}
-						<!-- Invoice created and filled correctly; only the print/settle step
-						     did not run, so the ERP has not marked it packed. Links to the
-						     invoice edit page — the operator settles it from there. -->
-						<button
-							type="button"
-							onclick={openErpInvoice}
-							class="flex w-full items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2.5 text-sm font-semibold text-sky-700 active:opacity-90 dark:text-sky-400"
-						>
-							<AlertTriangle class="size-4 shrink-0" />
-							<span class="min-w-0 flex-1 text-right">الفاتورة جاهزة لكن غير مرحّلة — افتحها ورحلها</span>
-							<Receipt class="size-4 shrink-0" />
-						</button>
-					{:else if erpStatus === 'FAILED'}
-						<div class="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-400">
-							<span class="flex items-center gap-2 font-semibold"><AlertTriangle class="size-4" /> فشل إنشاء فاتورة ERP</span>
-							<Button variant="outline" size="sm" class="h-8 gap-1.5 text-xs" onclick={retryErp}>
-								<RefreshCw class="size-3.5" /> إعادة
-							</Button>
-						</div>
-					{:else if erpStatus === 'CANCELLED'}
-						<div class="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
-							<Receipt class="size-4 shrink-0" />
-							<span class="font-semibold">فاتورة الـERP أُلغيت</span>
-						</div>
-					{/if}
-
-					<!-- The invoice is real but sits on the wrong debtor: it went to the
-					     branch instead of this reseller. Said here rather than left to
-					     bookkeeping, because from the ERP side it looks like an ordinary
-					     branch invoice. Two causes, and they do not have the same fix: with
-					     no ref on the order nobody linked this reseller in Genelog, while a
-					     ref that IS there means the link exists on our side and the ERP
-					     account no longer carries that mark — telling an operator to link an
-					     account they can already see linked sends them nowhere. -->
-					{#if order.erpBilledToBranch}
-						<div class="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
-							<AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
-							<span>
-								{#if order.erpCustomerRef}
-									سُجّلت الفاتورة على حساب الفرع لا على حساب {order.resellerName || 'الموزع'} —
-									حسابه مربوط في Genelog لكن الـERP لا يعرف علامة الربط ({order.erpCustomerRef})،
-									غالباً لأن حساباً آخر أخذها. أعد ربط حسابه من صفحة الموزعين في Genelog.
-								{:else}
-									سُجّلت الفاتورة على حساب الفرع لا على حساب {order.resellerName || 'الموزع'} —
-									اربط حسابه في الـERP من صفحة الموزعين في Genelog لتذهب فواتيره القادمة إليه.
-								{/if}
-							</span>
-						</div>
-					{/if}
-				{/if}
-
-				<!-- Dropship: the customer is the reseller's, and we never contact them.
-				     Stated plainly, because the absence of the confirmation block and
-				     the resend button otherwise reads as something being broken. -->
-				{#if noCustomerContact}
-					<Separator class="my-3" />
-					<div class="flex items-start gap-2 rounded-lg border border-amber-600/40 bg-amber-500/15 px-3 py-2.5 text-sm font-semibold text-amber-800 dark:text-amber-300">
-						<MessageCircleOff class="mt-0.5 size-4 shrink-0" />
-						<span>لا تُرسل أي رسالة إلى هذا الزبون — طلب دروبشيبنغ، والزبون يخص الموزع. يتابع الموزع حالة الطلب من حسابه.</span>
-					</div>
-				{/if}
-
-				<!-- Customer WhatsApp confirmation -->
-				{#if order.customerConfirmation || canMarkConfirmed}
-					<Separator class="my-3" />
-					{#if order.customerConfirmation === 'CONFIRMED'}
-						<div class="flex items-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm font-bold text-emerald-700 ring-1 ring-emerald-500/20 ring-inset backdrop-blur-xl dark:text-emerald-400">
-							<CircleCheck class="animate-approve-beat size-4 shrink-0" /> أكد الزبون الطلب عبر واتساب
-						</div>
-					{:else if order.customerConfirmation === 'CANCELLED'}
-						<div class="animate-reject-shake flex items-center gap-2 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm font-bold text-rose-700 ring-1 ring-rose-500/20 ring-inset backdrop-blur-xl dark:text-rose-400">
-							<CircleX class="animate-pop-in size-4 shrink-0" /> ألغى الزبون الطلب عبر واتساب
-						</div>
-					{:else if order.customerConfirmation === 'NO_RESPONSE'}
-						<div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm font-bold text-amber-700 ring-1 ring-amber-500/20 ring-inset backdrop-blur-xl dark:text-amber-400">
-							<div class="flex items-center gap-2">
-								<Hourglass class="size-4 shrink-0" />
-								<span>لم يرد الزبون على رسالة التأكيد</span>
-							</div>
-							{#if canMarkConfirmed}
-								<button
-									type="button"
-									onclick={() => { haptic(10); confirmCustomerOpen = true; }}
-									class="apple-press inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-600 px-3 text-xs font-bold text-white shadow-xs ring-1 ring-white/25 ring-inset transition-all hover:bg-emerald-500 active:bg-emerald-700"
-								>
-									<UserCheck class="size-3.5" /> تأكيد يدوياً
-								</button>
-							{/if}
-						</div>
-					{:else if order.customerConfirmation}
-						<div class="animate-wait-pulse flex flex-col gap-2.5 rounded-2xl border border-sky-500/30 bg-sky-500/10 p-3 text-sm font-bold text-sky-700 ring-1 ring-sky-500/20 ring-inset backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between dark:text-sky-300">
-							<div class="flex items-center gap-2">
-								<Hourglass class="size-4 shrink-0" />
-								<span>بانتظار تأكيد الزبون عبر واتساب</span>
-							</div>
-							<div class="flex flex-wrap items-center gap-1.5 sm:ms-auto">
-								{#if canResendConfirmation}
-									<button
-										type="button"
-										onclick={() => { haptic(10); resendConfirmOpen = true; }}
-										disabled={resendingConfirmation}
-										class="apple-press inline-flex h-8 items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/20 px-3 text-xs font-bold text-sky-800 ring-1 ring-sky-500/20 ring-inset transition-all hover:bg-sky-500/30 active:opacity-80 disabled:opacity-50 dark:text-sky-200"
-									>
-										{#if resendingConfirmation}
-											<Loader2 class="size-3.5 animate-spin" /> جاري الإرسال…
-										{:else}
-											<MessageSquarePlus class="size-3.5" /> إعادة إرسال
-										{/if}
-									</button>
-								{/if}
-								{#if canMarkConfirmed}
-									<button
-										type="button"
-										onclick={() => { haptic(10); confirmCustomerOpen = true; }}
-										class="apple-press inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-600 px-3 text-xs font-bold text-white shadow-xs ring-1 ring-white/25 ring-inset transition-all hover:bg-emerald-500 active:bg-emerald-700"
-									>
-										<UserCheck class="size-3.5" /> تأكيد الزبون يدوياً
-									</button>
-								{/if}
-							</div>
-						</div>
-					{:else if canMarkConfirmed}
-						<button
-							type="button"
-							onclick={() => { haptic(10); confirmCustomerOpen = true; }}
-							class="apple-press flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm font-bold text-emerald-700 ring-1 ring-emerald-500/20 ring-inset transition-all hover:bg-emerald-500/20 active:opacity-80 dark:text-emerald-400"
-						>
-							<UserCheck class="size-4" /> تأكيد الزبون يدوياً
-						</button>
-					{/if}
-				{/if}
 
 				<!-- What this customer ordered before. Collapsed: the summary line is
 				     the decision ("2 returned"), the orders are the detail. -->
@@ -2934,13 +3851,30 @@
 					{/if}
 				{/if}
 
-				<!-- History / Audit Trail -->
+				<!-- History / Audit Trail. Collapsed by default (2026-11-17): it is read
+				     when something needs explaining, not on every order, and open it
+				     was the longest thing on the page. -->
 				{#if order.history && order.history.length > 0}
 					<Separator class="my-3" />
-					<div class="flex items-center gap-2 text-sm font-bold">
+					<button
+						type="button"
+						bind:this={auditToggleEl}
+						onclick={toggleAudit}
+						aria-expanded={auditOpen}
+						class={cn(
+							'-mx-2 flex w-[calc(100%+1rem)] scroll-mt-24 items-center gap-2 rounded-xl px-2 py-1.5 text-sm font-bold transition-[background-color,transform] duration-150 hover:bg-muted/70 active:scale-[0.98] active:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+							auditOpen && 'bg-muted/50'
+						)}
+					>
 						<History class="size-4" /> سجل الطلب
-					</div>
-					<ol class="mt-2 space-y-2">
+						<span class="text-muted-foreground text-xs font-semibold tabular-nums">({order.history.length})</span>
+						<ChevronRight class={cn('text-muted-foreground ms-auto size-4 shrink-0 transition-transform', auditOpen && '-rotate-90')} />
+					</button>
+					{#if auditOpen}
+					<!-- In: full height at once, only faded/lifted — a growing slide starts at
+					     height 0, and near the page's end there was then no room to scroll,
+					     so the first tap's scroll was clamped to nothing. -->
+					<ol class="mt-2 space-y-2" in:fly={{ y: -8, duration: 200 }} out:slide={{ duration: 180 }}>
 						{#each order.history as entry (entry.id)}
 							{@const actionColors: Record<string, string> = {
 								APPROVED: 'bg-emerald-500',
@@ -2951,7 +3885,8 @@
 								FAILED: 'bg-rose-400',
 								RETRIED: 'bg-orange-500',
 								PACKED: 'bg-violet-500',
-								CALLBACK_RECEIVED: 'bg-sky-500'
+								CALLBACK_RECEIVED: 'bg-sky-500',
+								ASSIGNED: 'bg-indigo-400'
 							}}
 							{@const actionLabels: Record<string, string> = {
 								APPROVED: 'موافقة',
@@ -2962,7 +3897,8 @@
 								FAILED: 'فشل',
 								RETRIED: 'إعادة محاولة',
 								PACKED: 'تجهيز',
-								CALLBACK_RECEIVED: 'تحديث الحالة'
+								CALLBACK_RECEIVED: 'تحديث الحالة',
+								ASSIGNED: 'توزيع'
 							}}
 							<li class="flex items-start gap-3">
 								<div class="mt-1.5 flex flex-col items-center">
@@ -2985,6 +3921,13 @@
 									{#each formatHistoryChanges(entry.changes) as line}
 										<p class="text-muted-foreground mt-0.5 text-xs">{line}</p>
 									{/each}
+									{#if entry.changesHidden}
+										<!-- An edit to the address or the phone. That it happened,
+										     and who did it, is not the secret — the values are. -->
+										<p class="mt-0.5 flex items-center gap-1 text-xs text-slate-500">
+											<Lock class="size-3 shrink-0" /> تغييرات مخفية — الطلب محجوز
+										</p>
+									{/if}
 									<p class="text-muted-foreground mt-0.5 text-xs" dir="ltr">
 										{formatDateTime(entry.createdAt)}
 									</p>
@@ -2992,12 +3935,33 @@
 							</li>
 						{/each}
 					</ol>
+					{/if}
 				{/if}
 			</div>
 
 			<!-- Floating Apple Liquid Glass Action Dock Island -->
-			<div class="sticky bottom-2 z-30 mx-3 my-2 pointer-events-auto" style="padding-bottom: max(0.25rem, env(safe-area-inset-bottom));">
-				<div class="rounded-3xl border border-black/[0.08] bg-white/85 p-3 shadow-[0_12px_44px_-6px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset backdrop-blur-3xl backdrop-saturate-200 dark:border-white/[0.14] dark:bg-[#18181c]/88 dark:shadow-[0_16px_50px_-8px_rgba(0,0,0,0.6),0_6px_20px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.10]">
+			<div use:toastClearance class="sticky bottom-2 z-30 mx-3 my-2 pointer-events-auto" style="padding-bottom: max(0.25rem, env(safe-area-inset-bottom));">
+				<div class="rounded-3xl border border-black/[0.08] bg-white/95 p-2.5 shadow-[0_12px_44px_-6px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset dark:backdrop-blur-3xl dark:backdrop-saturate-200 dark:border-white/[0.14] dark:bg-[#18181c]/88 dark:shadow-[0_16px_50px_-8px_rgba(0,0,0,0.6),0_6px_20px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.10]">
+					{#if lockedOther}
+						<!-- The dock is the whole action surface of this screen, so a held
+						     order replaces it rather than disabling a dozen buttons one by
+						     one. Every one of them would be refused with 423 anyway, and a
+						     row of dead controls reads as a broken app; this reads as
+						     somebody else's work, which is what it is.
+						     The thread below stays open — asking the holder to release it
+						     is the intended next move, and it is one tap away. -->
+						<div
+							class="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-2xl border-2 border-dashed border-slate-400/70 bg-slate-500/10 px-3 py-3 text-center text-slate-700 dark:border-slate-500/60 dark:text-slate-300"
+						>
+							<Lock class="size-5 shrink-0" />
+							<span class="text-sm font-extrabold">
+								محجوز لدى {order?.lock?.by.name} — لا يمكنك تنفيذ إجراء عليه
+							</span>
+							<span class="w-full text-xs font-semibold opacity-80">
+								راسله في محادثة الطلب أدناه إذا كنت تحتاجه
+							</span>
+						</div>
+					{:else}
 					{#if order?.customerConfirmation === 'CANCELLED' && (isPending || canPack || canSendNoItems)}
 						<!-- Sits right on the action dock, not just in the confirmation
 						     section further up the page — the op is looking at THIS row
@@ -3006,6 +3970,49 @@
 						<div class="animate-reject-shake mb-3 flex items-center gap-2 rounded-2xl border-2 border-rose-500/50 bg-rose-500/15 p-3 text-sm font-extrabold text-rose-700 ring-1 ring-rose-500/25 ring-inset dark:text-rose-300">
 							<CircleX class="animate-pop-in size-5 shrink-0" />
 							<span>⚠️ الزبون ألغى الطلب — لا ترسله للوسيط أو المندوب</span>
+						</div>
+					{/if}
+					{#if replacedInvoicePending}
+						<!-- The system invoice a hand-made link replaced. It is still in
+						     the ERP, against the same stock and the same debtor, so it
+						     rides the dock — on screen however far down the operator is —
+						     until it is cancelled. It sat in the strip atop the order
+						     until 2026-11-18, where it scrolled away and crowded the
+						     header. Once cancelled, the edit panel's ERP section keeps
+						     the one-line receipt of that. -->
+						<div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-800 ring-1 ring-amber-500/15 ring-inset dark:text-amber-300">
+							<p class="flex min-w-0 flex-1 basis-60 items-start gap-2 text-xs font-bold leading-relaxed">
+								<AlertTriangle class="mt-0.5 size-4 shrink-0" />
+								<span>
+									فاتورة النظام القديمة ما زالت في الـERP — ألغِها وإلا تُحسب الأصناف مرتين.
+									{#if replacedInvoiceLegacy}
+										<span class="block font-semibold opacity-80">فاتورة قديمة لا يصلها النظام — ألغِها من الـERP، ثم أكّد هنا.</span>
+									{/if}
+								</span>
+							</p>
+							<div class="flex shrink-0 gap-1.5 ms-auto">
+								<Button variant="outline" size="sm" class="h-8 gap-1.5 text-xs" onclick={openReplacedInvoice}>
+									<Receipt class="size-3.5" /> فتح القديمة
+								</Button>
+								<Button
+									size="sm"
+									class={cn(
+										'h-8 gap-1.5 text-xs',
+										replacedCancelArmed ? 'bg-rose-600 text-white hover:bg-rose-700' : 'bg-amber-600 text-white hover:bg-amber-700'
+									)}
+									disabled={replacedCancelling}
+									onclick={cancelReplacedInvoice}
+								>
+									{#if replacedCancelling}<Loader2 class="size-3.5 animate-spin" />{:else}<X class="size-3.5" />{/if}
+									{#if replacedCancelArmed}
+										اضغط مرة أخرى للتأكيد
+									{:else if replacedInvoiceLegacy}
+										أُلغيت في الـERP
+									{:else}
+										إلغاء فاتورة النظام
+									{/if}
+								</Button>
+							</div>
 						</div>
 					{/if}
 					{#if rejectOpen}
@@ -3050,137 +4057,141 @@
 						</div>
 					{/if}
 
+					<!-- One slim row since 2026-11-18. It was a grid of tall tiles, icon
+					     over label, three to a row — eight actions made three rows of
+					     dock across a desktop. Now: the step forward leads (right), the
+					     everyday tools follow, and whatever undoes or deletes sits apart
+					     at the far end, where a hand on its way to تجهيز does not land.
+					     On a phone the same pills wrap and stretch to fill each row. -->
 					{#if isPending}
-						<div class="grid grid-cols-3 gap-2">
-							<Button
-								class="apple-press h-13 flex-col gap-1 rounded-2xl border border-rose-500/30 bg-rose-500/15 text-xs font-bold text-rose-700 ring-1 ring-rose-500/10 ring-inset transition-all hover:bg-rose-500/25 active:bg-rose-500/35 dark:text-rose-300 sm:text-sm [&_svg]:size-5"
-								onclick={toggleReject}
-							>
-								<X /> رفض
-							</Button>
-							<Button
-								variant="outline"
-								class="apple-press h-13 flex-col gap-1 rounded-2xl border border-border/60 bg-secondary/70 text-xs font-bold text-foreground shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-white/10 ring-inset backdrop-blur-md transition-all hover:bg-secondary/90 active:bg-secondary dark:ring-white/10 sm:text-sm [&_svg]:size-5"
-								onclick={() => { haptic(12); editOpen = true; }}
-							>
-								<Edit3 /> تعديل
-							</Button>
-							<Button
-								class="apple-press h-13 flex-col gap-1 rounded-2xl border border-emerald-400/30 bg-emerald-600 text-xs font-bold text-white shadow-[0_4px_20px_rgba(16,185,129,0.4)] ring-1 ring-white/25 ring-inset transition-all hover:bg-emerald-500 active:bg-emerald-700 sm:text-sm [&_svg]:size-5"
-								onclick={() => { haptic(15); void doApprove(); }}
-								disabled={submitting}
-							>
-								<Check /> موافقة
-							</Button>
+						<div class="flex flex-wrap items-center gap-2">
+							<div class="flex flex-1 flex-wrap items-center gap-1.5">
+								<Button variant="secondary" class={cn(dockBtn, dockTone.primary)} onclick={() => { haptic(15); void doApprove(); }} disabled={submitting}>
+									<Check /> موافقة
+								</Button>
+								<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={() => { haptic(12); editOpen = true; }}>
+									<Edit3 /> تعديل
+								</Button>
+							</div>
+							<div class="flex flex-wrap items-center gap-1.5 max-sm:w-full">
+								<Button variant="secondary" class={cn(dockBtn, dockTone.danger)} onclick={toggleReject}>
+									<X /> رفض
+								</Button>
+							</div>
 						</div>
 					{:else}
-						<div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-							<Button
-								variant="outline"
-								class="apple-press h-13 flex-col gap-1 rounded-2xl border border-border/60 bg-secondary/70 text-xs font-bold text-foreground shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-white/10 ring-inset backdrop-blur-md transition-all hover:bg-secondary/90 active:bg-secondary dark:ring-white/10 sm:text-sm [&_svg]:size-5"
-								onclick={() => { haptic(12); editOpen = true; }}
-							>
-								<Edit3 /> تعديل
-							</Button>
-							{#if canPack}
-								<Button
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-emerald-400/30 bg-emerald-600 text-xs font-bold text-white shadow-[0_4px_20px_rgba(16,185,129,0.4)] ring-1 ring-white/25 ring-inset transition-all hover:bg-emerald-500 active:bg-emerald-700 sm:text-sm [&_svg]:size-5"
-									onclick={() => { haptic(12); packOpen = true; }}
-								>
-									<Box /> تجهيز
+						<div class={cn('flex flex-wrap items-center gap-2', justApproved && 'animate-dock-swap')}>
+							<div class="flex flex-1 flex-wrap items-center gap-1.5">
+								{#if canPack}
+									<Button
+										variant="secondary"
+										class={cn(dockBtn, dockTone.primary, justApproved && 'animate-next-step')}
+										onclick={() => { haptic(12); packOpen = true; }}
+									>
+										<Box /> تجهيز
+									</Button>
+								{/if}
+								{#if canSendNoItems}
+									<Button
+										variant="secondary"
+										class={cn(dockBtn, dockTone.primary, justApproved && 'animate-next-step')}
+										onclick={() => { haptic(12); packConfirmDirect = true; }}
+									>
+										<Truck /> إرسال
+									</Button>
+								{/if}
+								{#if canResend}
+									<Button variant="secondary" class={cn(dockBtn, dockTone.primary)} onclick={() => { haptic(12); openResend(false); }}>
+										<RefreshCw /> إعادة إرسال للوسيط
+									</Button>
+								{/if}
+								<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={() => { haptic(12); editOpen = true; }}>
+									<Edit3 /> تعديل
 								</Button>
-							{/if}
-							{#if canSendNoItems}
-								<Button
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-emerald-400/30 bg-emerald-600 text-xs font-bold text-white shadow-[0_4px_20px_rgba(16,185,129,0.4)] ring-1 ring-white/25 ring-inset transition-all hover:bg-emerald-500 active:bg-emerald-700 sm:text-sm [&_svg]:size-5"
-									onclick={() => { haptic(12); packConfirmDirect = true; }}
-								>
-									<Truck /> إرسال
-								</Button>
-							{/if}
-							{#if canCancel}
-								<Button
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-rose-500/30 bg-rose-500/15 text-xs font-bold text-rose-700 ring-1 ring-rose-500/10 ring-inset transition-all hover:bg-rose-500/25 active:bg-rose-500/35 dark:text-rose-300 sm:text-sm [&_svg]:size-5"
-									onclick={openCancel}
-								>
-									<X /> إلغاء
-								</Button>
-							{/if}
-							{#if erpUrl}
-								<Button
-									variant="outline"
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-border/60 bg-secondary/70 text-xs font-bold text-foreground shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-white/10 ring-inset backdrop-blur-md transition-all hover:bg-secondary/90 active:bg-secondary dark:ring-white/10 sm:text-sm [&_svg]:size-5"
-									onclick={openErpInvoice}
-								>
-									<LinkIcon /> فاتورة ERP
-								</Button>
-							{:else if erpStatus === 'QUEUED' || erpStatus === 'PROCESSING'}
-								<Button
-									variant="outline"
-									disabled
-									class="animate-wait-pulse h-13 flex-col gap-1 rounded-2xl border border-sky-500/40 bg-sky-500/15 text-xs font-bold text-sky-700 ring-1 ring-sky-500/15 ring-inset disabled:opacity-90 dark:text-sky-300 sm:text-sm [&_svg]:size-5"
-								>
-									<Loader2 class="animate-spin" /> ERP قيد الإنشاء
-								</Button>
-							{/if}
-							{#if hasTracking}
-								<!-- Opens the receipt PDF in a tab (does not print). Gated on
-								     having a tracking number, not on qrLink: the receipt is
-								     fetched by tracking number now, and qrLink is a dead URL
-								     kept only for the record. -->
-								<Button
-									variant="outline"
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-border/60 bg-secondary/70 text-xs font-bold text-foreground shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-white/10 ring-inset backdrop-blur-md transition-all hover:bg-secondary/90 active:bg-secondary dark:ring-white/10 sm:text-sm [&_svg]:size-5"
-									onclick={printReceipt}
-								>
-									<Receipt /> عرض الوصل
-								</Button>
-							{/if}
-							{#if hasTracking && !isStickerOrder}
-								<!-- Sends a print job to the physical printer via the print agent.
-								     Two taps: the first turns this into the question, the second
-								     prints. See doReprint. -->
-								<Button
-									variant="outline"
-									aria-label={reprintArmed ? 'تأكيد طباعة الوصل' : 'طباعة الوصل'}
-									class={cn(
-										'apple-press h-13 flex-col gap-1 rounded-2xl border text-xs font-bold shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-inset backdrop-blur-md transition-all sm:text-sm [&_svg]:size-5',
-										reprintArmed
-											// The dark: variants are not redundant: the outline button
-											// carries its own dark:bg-input/30, which twMerge keeps
-											// (different variant prefix) and which then wins in dark
-											// mode — leaving the armed state looking like the resting one.
-											? 'border-sky-600 bg-sky-600 text-white ring-sky-400/30 hover:bg-sky-600 active:bg-sky-700 dark:border-sky-600 dark:bg-sky-600 dark:hover:bg-sky-600 dark:active:bg-sky-700'
-											: 'border-border/60 bg-secondary/70 text-foreground ring-white/10 hover:bg-secondary/90 active:bg-secondary dark:ring-white/10'
-									)}
-									onclick={doReprint}
-								>
-									<Printer /> {reprintArmed ? 'تأكيد الطباعة؟' : 'طباعة الوصل'}
-								</Button>
-							{/if}
-							{#if canRelink}
-								<!-- Printerless sticker order: rebind to a fresh preprinted
-								     sticker when the original label is damaged or lost. -->
-								<Button
-									variant="outline"
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-border/60 bg-secondary/70 text-xs font-bold text-foreground shadow-[0_2px_8px_rgba(0,0,0,0.06)] ring-1 ring-white/10 ring-inset backdrop-blur-md transition-all hover:bg-secondary/90 active:bg-secondary dark:ring-white/10 sm:text-sm [&_svg]:size-5"
-									onclick={openRelink}
-								>
-									<ScanLine /> ملصق بديل
-								</Button>
-							{/if}
-							{#if canCarrierCancel}
-								<!-- App/sticker order: delete it at Alwaseet only (local status
-								     stays as-is). -->
-								<Button
-									variant="outline"
-									class="apple-press h-13 flex-col gap-1 rounded-2xl border border-rose-500/40 bg-rose-500/10 text-xs font-bold text-rose-700 ring-1 ring-rose-500/15 ring-inset backdrop-blur-md transition-all hover:bg-rose-500/20 active:bg-rose-500/25 dark:text-rose-300 sm:text-sm [&_svg]:size-5"
-									onclick={() => (carrierCancelOpen = true)}
-								>
-									<Trash2 /> حذف من الوسيط
-								</Button>
+								{#if erpUrl}
+									<Button
+										variant="secondary"
+										class={cn(dockBtn, dockTone.neutral)}
+										onclick={openErpInvoice}
+										title={erpStatus === 'SETTLED' ? 'فاتورة ERP — رُحّلت تلقائياً' : 'فتح فاتورة ERP'}
+									>
+										<LinkIcon /> فاتورة ERP
+									</Button>
+								{:else if erpStatus === 'QUEUED' || erpStatus === 'PROCESSING'}
+									<Button variant="secondary" disabled class={cn(dockBtn, dockTone.waiting)}>
+										<Loader2 class="animate-spin" /> ERP قيد الإنشاء
+									</Button>
+								{:else if canLinkInvoice}
+									<!-- No system invoice: the hand-made invoice's link is one tap
+									     away, in the edit panel's ERP section. -->
+									<Button variant="secondary" class={cn(dockBtn, dockTone.neutral, 'border-dashed border-border')} onclick={editInvoiceLink}>
+										<LinkIcon /> رابط فاتورة
+									</Button>
+								{/if}
+								{#if hasTracking}
+									<!-- Opens the receipt PDF in a tab (does not print). Gated on
+									     having a tracking number, not on qrLink: the receipt is
+									     fetched by tracking number now, and qrLink is a dead URL
+									     kept only for the record. -->
+									<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={printReceipt}>
+										<Receipt /> عرض الوصل
+									</Button>
+								{/if}
+								{#if (hasTracking && !isStickerOrder) || isLocalOrder}
+									<!-- Sends a print job to the physical printer via the print agent:
+									     the carrier receipt, or for an own-driver order our label.
+									     Two taps: the first turns this into the question, the second
+									     prints. See doReprint. -->
+									<Button
+										variant="secondary"
+										aria-label={reprintArmed ? 'تأكيد الطباعة' : isLocalOrder ? 'طباعة ملصق المندوب' : 'طباعة الوصل'}
+										class={cn(dockBtn, reprintArmed ? dockTone.armed : dockTone.neutral)}
+										onclick={doReprint}
+									>
+										<Printer /> {reprintArmed ? 'تأكيد الطباعة؟' : isLocalOrder ? 'طباعة الملصق' : 'طباعة الوصل'}
+									</Button>
+								{/if}
+								{#if canRelink}
+									<!-- Printerless sticker order: rebind to a fresh preprinted
+									     sticker when the original label is damaged or lost. -->
+									<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={openRelink}>
+										<ScanLine /> ملصق بديل
+									</Button>
+								{/if}
+								{#if canMoveToLocal}
+									<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={() => { haptic(12); openToLocal(); }}>
+										<Truck /> تحويل لمندوب محلي
+									</Button>
+								{/if}
+								{#if canMoveToCarrier}
+									<Button variant="secondary" class={cn(dockBtn, dockTone.neutral)} onclick={() => { haptic(12); toCarrierSticker = ''; toCarrierOpen = true; }}>
+										<Truck /> تحويل للوسيط
+									</Button>
+								{/if}
+							</div>
+							{#if canDuplicate || canCarrierCancel || canCancel}
+								<div class="flex flex-wrap items-center gap-1.5 max-sm:w-full">
+									{#if canDuplicate}
+										<Button variant="secondary" class={cn(dockBtn, dockTone.warn)} onclick={() => { haptic(12); openResend(true); }}>
+											<RefreshCw /> انشاء وصل جديد مكرر
+										</Button>
+									{/if}
+									{#if canCarrierCancel}
+										<!-- App/sticker order: delete it at Alwaseet only (local
+										     status stays as-is). -->
+										<Button variant="secondary" class={cn(dockBtn, dockTone.danger)} onclick={() => (carrierCancelOpen = true)}>
+											<Trash2 /> حذف من الوسيط
+										</Button>
+									{/if}
+									{#if canCancel}
+										<Button variant="secondary" class={cn(dockBtn, dockTone.danger)} onclick={openCancel}>
+											<X /> إلغاء
+										</Button>
+									{/if}
+								</div>
 							{/if}
 						</div>
+					{/if}
 					{/if}
 				</div>
 			</div>
@@ -3190,8 +4201,9 @@
 	<EditPanel
 		{order}
 		bind:open={editOpen}
-		onClose={() => (editOpen = false)}
+		onClose={() => { editOpen = false; pointInvoice = false; }}
 		onSaved={handleSavedFromEdit}
+		pointAtInvoice={pointInvoice}
 		{cities}
 	/>
 
@@ -3202,6 +4214,7 @@
 		onClose={() => (packOpen = false)}
 		onPacked={handlePacked}
 		onGoToHistory={() => jumpTo('history')}
+		onFailed={() => { void loadOrder(); onChanged?.(); }}
 	/>
 
 	{#if viewerSrc}
@@ -3526,6 +4539,184 @@
 		</DialogContent>
 	</Dialog>
 
+	<!-- Move a local-driver order to Alwaseet -->
+	<Dialog bind:open={toCarrierOpen}>
+		<DialogContent class="max-w-sm gap-4 rounded-3xl border border-border/60 bg-background/95 p-5 shadow-2xl backdrop-blur-2xl">
+			<DialogHeader>
+				<DialogTitle class="text-center text-lg font-bold">تحويل للوسيط</DialogTitle>
+			</DialogHeader>
+			<p class="text-muted-foreground text-center text-sm leading-relaxed">
+				{printerless
+					? 'امسح ملصقاً مطبوعاً والصقه على الطرد. سيُربط الطلب به لدى الوسيط'
+					: 'سيُنشأ طلب لدى الوسيط برقم جديد ويُطبع الوصل'}، ويُسحب الطلب من
+				{order?.shipment?.localDriverName || 'المندوب'} ويُبلَّغ بذلك.
+			</p>
+			{#if printerless}
+				<StickerScanner onValid={(id) => (toCarrierSticker = id)} onReset={() => (toCarrierSticker = '')} />
+			{/if}
+			<DialogFooter class="grid grid-cols-2 gap-2">
+				<Button
+					variant="outline"
+					class="h-12 text-base font-bold"
+					onclick={() => (toCarrierOpen = false)}
+					disabled={movingToCarrier}
+				>
+					رجوع
+				</Button>
+				<Button
+					class="h-12 bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700"
+					onclick={() => { haptic(15); void doMoveToCarrier(); }}
+					disabled={movingToCarrier || (printerless && !toCarrierSticker)}
+				>
+					{movingToCarrier ? '…' : 'تحويل'}
+				</Button>
+			</DialogFooter>
+		</DialogContent>
+	</Dialog>
+
+	<!-- Move an Alwaseet order to one of our own drivers -->
+	<Dialog bind:open={toLocalOpen}>
+		<DialogContent class="max-w-md gap-4 rounded-3xl border border-border/60 bg-background/95 p-5 shadow-2xl backdrop-blur-2xl">
+			<DialogHeader>
+				<DialogTitle class="text-center text-lg font-bold">تحويل لمندوب محلي</DialogTitle>
+			</DialogHeader>
+			<p class="text-muted-foreground text-center text-sm leading-relaxed">
+				{order?.shipment?.carrierArchivedAt
+					? 'الطلب محذوف من الوسيط. سيُسلَّم للمندوب المختار.'
+					: 'سيُحذف الطلب من الوسيط ثم يُسلَّم للمندوب المختار. لا يمكن التراجع.'}
+			</p>
+			<DriverPicker bind:drivers={toLocalDrivers} bind:selected={toLocalDriverId} class="max-h-72" />
+			<label class="grid gap-1.5">
+				<span class="text-muted-foreground text-xs font-bold">أجرة المندوب — تُخصم من المبلغ، لا تُضاف عليه</span>
+				<input
+					type="number"
+					inputmode="numeric"
+					min="0"
+					step="250"
+					placeholder={String(driverFeeFor(order))}
+					bind:value={toLocalFee}
+					class="h-12 rounded-2xl border border-border/60 bg-secondary/50 px-4 text-sm"
+				/>
+			</label>
+			<DialogFooter class="grid grid-cols-2 gap-2">
+				<Button
+					variant="outline"
+					class="h-12 text-base font-bold"
+					onclick={() => (toLocalOpen = false)}
+					disabled={movingToLocal}
+				>
+					رجوع
+				</Button>
+				<Button
+					class="h-12 bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700"
+					onclick={() => { haptic(15); void doMoveToLocal(); }}
+					disabled={movingToLocal || !toLocalDriverId}
+				>
+					{movingToLocal ? '…' : 'تحويل'}
+				</Button>
+			</DialogFooter>
+		</DialogContent>
+	</Dialog>
+
+	<!-- Resend to Alwaseet as a new order. The duplicate case is red on purpose
+	     and moves its confirm button between steps, so three taps on one spot
+	     cannot walk through it. -->
+	<Dialog bind:open={resendOpen}>
+		<DialogContent
+			class={cn(
+				'max-w-sm gap-4 rounded-3xl p-5 shadow-2xl backdrop-blur-2xl',
+				resendDuplicate
+					? 'border-2 border-rose-600 bg-rose-50/95 shadow-rose-600/30 dark:bg-rose-950/95'
+					: 'border border-border/60 bg-background/95'
+			)}
+		>
+			{#if resendDuplicate}
+				<div class="flex flex-col items-center gap-3">
+					<div class="flex size-16 animate-pulse items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_0_30px_rgba(225,29,72,0.6)]">
+						<AlertTriangle class="size-9" />
+					</div>
+					<div class="flex gap-1.5" aria-hidden="true">
+						{#each [1, 2, 3] as n (n)}
+							<span
+								class={cn(
+									'h-1.5 w-8 rounded-full',
+									n <= resendStep ? 'bg-rose-600' : 'bg-rose-600/20'
+								)}
+							></span>
+						{/each}
+					</div>
+				</div>
+			{/if}
+			<DialogHeader>
+				<DialogTitle
+					class={cn(
+						'text-center font-bold',
+						resendDuplicate ? 'text-xl text-rose-700 dark:text-rose-300' : 'text-lg'
+					)}
+				>
+					{resendDuplicate ? `انشاء وصل جديد مكرر (${resendStep}/3)` : 'إعادة إرسال للوسيط'}
+				</DialogTitle>
+			</DialogHeader>
+			{#if !resendDuplicate}
+				<p class="text-muted-foreground text-center text-sm leading-relaxed">
+					{printerless
+						? 'امسح ملصقاً مطبوعاً جديداً والصقه على الطرد. سيُنشأ طلب جديد لدى الوسيط مربوط به.'
+						: 'سيُنشأ طلب جديد لدى الوسيط برقم جديد ويُطبع وصل جديد.'}
+					فاتورة ERP تبقى كما هي ويُحدَّث رقمها المرجعي.
+				</p>
+			{:else if resendStep === 1}
+				<p class="text-center text-sm leading-relaxed font-bold text-rose-800 dark:text-rose-200">
+					⚠️ {opCall}الطلب القديم ما زال فعالاً لدى الوسيط. سيُنشأ طلب ثانٍ لنفس الطرد برقم جديد.
+				</p>
+			{:else if resendStep === 2}
+				<p class="text-center text-sm leading-relaxed font-bold text-rose-800 dark:text-rose-200">
+					⚠️ {opCall}القديم لن يُحذف تلقائياً ولن نتابعه بعد الآن — يجب حذفه يدوياً من تطبيق
+					الوسيط، وإلا قد يذهب مندوبان لنفس الطرد.
+				</p>
+			{:else}
+				<p class="rounded-2xl bg-rose-600 px-3 py-2 text-center text-base leading-relaxed font-black text-white">
+					{opCall}تأكيد أخير: انشاء وصل جديد مكرر الآن؟ لا يمكن التراجع.
+				</p>
+			{/if}
+			{#if printerless}
+				<!-- Outside the step blocks so the scan survives steps 1→3. -->
+				<StickerScanner onValid={(id) => (resendSticker = id)} onReset={() => (resendSticker = '')} />
+			{/if}
+			{#if order?.shipment?.trackingNumber}
+				<p class="text-muted-foreground text-center text-xs tabular-nums" dir="ltr">
+					#{order.shipment.trackingNumber} → {printerless && resendSticker ? `#${resendSticker}` : 'رقم جديد'}
+				</p>
+			{/if}
+			<DialogFooter class="grid grid-cols-2 gap-2">
+				<Button
+					variant="outline"
+					class="h-12 text-base font-bold"
+					onclick={() => (resendOpen = false)}
+					disabled={resending}
+				>
+					رجوع
+				</Button>
+				<Button
+					class={cn(
+						'h-12 text-base font-bold text-white',
+						resendDuplicate
+							? 'bg-rose-600 hover:bg-rose-700'
+							: 'bg-emerald-600 hover:bg-emerald-700',
+						// Step 2 swaps sides with «رجوع».
+						resendDuplicate && resendStep === 2 && 'order-first'
+					)}
+					onclick={confirmResend}
+					disabled={resending ||
+						resendStepLocked ||
+						// The final send needs the scanned sticker on a printerless branch.
+						(printerless && !resendSticker && (!resendDuplicate || resendStep === 3))}
+				>
+					{resending ? '…' : resendDuplicate && resendStep < 3 ? 'متابعة' : 'إرسال'}
+				</Button>
+			</DialogFooter>
+		</DialogContent>
+	</Dialog>
+
 	<!-- Manual customer confirmation (OPERATOR + ADMIN) -->
 	<Dialog bind:open={confirmCustomerOpen}>
 		<DialogContent class="max-w-sm gap-4 rounded-3xl border border-border/60 bg-background/95 p-5 shadow-2xl backdrop-blur-2xl">
@@ -3692,41 +4883,15 @@
 {/if}
 
 <style>
-	/* Shimmer used for the ERP stock placeholders. The sweep runs right-to-left
-	   to match the RTL reading direction — transforms ignore `dir`, so it has to
-	   be done in the keyframes rather than left to the layout. */
-	:global(.wave) {
-		position: relative;
-		overflow: hidden;
-		background-color: color-mix(in oklab, currentColor 10%, transparent);
-	}
-
-	:global(.wave::after) {
-		content: '';
-		position: absolute;
-		inset: 0;
-		transform: translateX(100%);
-		background-image: linear-gradient(
-			90deg,
-			transparent,
-			color-mix(in oklab, currentColor 16%, transparent),
-			transparent
-		);
-		animation: stock-wave 1.3s ease-in-out infinite;
-	}
-
-	@keyframes stock-wave {
-		to {
-			transform: translateX(-100%);
+	@media (prefers-reduced-motion: no-preference) {
+		.reveal-numbers :global(.stock-number) {
+			transition: transform var(--duration-quick) var(--ease-smooth-out), opacity var(--duration-quick) var(--ease-smooth-out);
 		}
-	}
-
-	/* Respect the OS setting: hold a steady tint instead of sweeping. */
-	@media (prefers-reduced-motion: reduce) {
-		:global(.wave::after) {
-			animation: none;
-			transform: none;
-			background-image: none;
+		@starting-style {
+			.reveal-numbers :global(.stock-number) {
+				transform: translateY(20%);
+				opacity: 0;
+			}
 		}
 	}
 </style>

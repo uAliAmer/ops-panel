@@ -80,6 +80,10 @@
 @theme inline {
 	/* --font-sans and --font-display live in app-fonts.css, which owns every
 	   typeface decision — see the note at the top of that file. */
+	/* Elak Alsafi's brand teal and mint: a dropship order wears the portal it
+	   came from. Teal carries it on the light theme, mint on the dark one. */
+	--color-elak: #07545a;
+	--color-elak-mint: #8fe3cf;
 	--radius-sm: calc(var(--radius) - 4px);
 	--radius-md: calc(var(--radius) - 2px);
 	--radius-lg: var(--radius);
@@ -226,6 +230,57 @@
 		animation: erp-point 1.1s ease-in-out infinite;
 	}
 
+	/* The dock's next-step button in the moment after an approve. The order does
+	   not leave the screen any more — موافقة is replaced by تجهيز in the same
+	   spot — so the new button announces itself for three beats. Finite on
+	   purpose: this is a handoff, not an alert that wants answering. */
+	@keyframes next-step-flash {
+		0%, 100% {
+			transform: scale(1);
+			box-shadow: 0 4px 20px rgba(16, 185, 129, 0.4);
+		}
+		50% {
+			transform: scale(1.04);
+			box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.28), 0 6px 26px rgba(16, 185, 129, 0.55);
+		}
+	}
+	.animate-next-step {
+		animation: next-step-flash 0.9s ease-in-out 3;
+	}
+
+	/* The order detail in the moment after an approve. The order does not leave
+	   the screen any more, so the change has to be visible where it happened:
+	   the status badge pops to its new label and the action dock rises carrying
+	   the buttons that replaced موافقة. */
+	@keyframes status-swap {
+		0%   { transform: scale(0.82); opacity: 0.35; }
+		55%  { transform: scale(1.18); opacity: 1; }
+		100% { transform: scale(1); opacity: 1; }
+	}
+	.animate-status-swap {
+		animation: status-swap 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+	}
+
+	@keyframes dock-swap {
+		0%   { transform: translateY(12px); opacity: 0; }
+		100% { transform: translateY(0); opacity: 1; }
+	}
+	.animate-dock-swap {
+		animation: dock-swap 0.34s cubic-bezier(0.23, 1, 0.32, 1) both;
+	}
+
+	/* A card approved from the list, confirming itself before it leaves for
+	   «للتجهيز» — a card that simply vanishes under the finger reads as a
+	   mis-tap rather than a success. */
+	@keyframes card-approved {
+		0%   { transform: scale(1); }
+		40%  { transform: scale(1.025); }
+		100% { transform: scale(1); }
+	}
+	.animate-card-approved {
+		animation: card-approved 0.46s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+	}
+
 	@media (prefers-reduced-motion: reduce) {
 		.animate-blink,
 		.animate-wait-pulse,
@@ -234,7 +289,11 @@
 		.animate-reject-shake,
 		.animate-chat-wobble,
 		.animate-erp-blink,
-		.animate-erp-point {
+		.animate-erp-point,
+		.animate-next-step,
+		.animate-status-swap,
+		.animate-dock-swap,
+		.animate-card-approved {
 			animation: none;
 		}
 	}
@@ -265,6 +324,165 @@
 
 .animate-arrival-pulse {
 	animation: arrival-pulse 1.8s cubic-bezier(0.23, 1, 0.32, 1) ease-out;
+}
+
+@property --glass-angle {
+	syntax: '<angle>';
+	inherits: true;
+	initial-value: 200deg;
+}
+
+/* ── Liquid glass buttons (2026-11-20) ───────────────────────────────────
+   One material for every button in the panel, after Apple's Liquid Glass:
+   a body you can see the page through (blur + saturate), a specular rim
+   along the top where light catches the edge, a darker inner lip at the
+   bottom where the glass is thickest, a hairline ring so it holds its shape
+   on any ground, and a soft contact shadow.
+
+   Written as background-COLOR plus background-IMAGE on purpose. The sheen
+   lives in the image layers, the body in the colour, so a call site that
+   already says `bg-emerald-600` or `bg-rose-500/15` keeps its own colour and
+   still gets the glass — Tailwind's utilities sit in a later layer and win
+   the colour, never the image. That is what lets the material reach the
+   230-odd hand-built buttons without touching what each one means.
+
+   No SVG displacement (refraction): it is backdrop-filter: url(), Chromium
+   only, and it costs a filter pass per button — on the cheap laptops
+   AnimatedNumber already had to be tuned for, a list of these would stutter.
+   The rim and the lip are what the eye reads as glass anyway. */
+@layer components {
+	.glass {
+		--glass-rim: rgb(255 255 255 / 0.95);
+		--glass-ring: rgb(255 255 255 / 0.55);
+		--glass-edge: rgb(0 0 0 / 0.07);
+		--glass-lip: rgb(0 0 0 / 0.05);
+		background-color: rgb(255 255 255 / 0.5);
+		background-image:
+			radial-gradient(120% 80% at 50% -10%, rgb(255 255 255 / 0.65), transparent 55%),
+			linear-gradient(180deg, rgb(255 255 255 / 0.28), rgb(255 255 255 / 0) 60%);
+		-webkit-backdrop-filter: blur(14px) saturate(185%);
+		backdrop-filter: blur(14px) saturate(185%);
+		box-shadow:
+			inset 0 0.5px 0 var(--glass-rim),
+			inset 0 -1px 1px var(--glass-lip),
+			0 0 0 0.5px var(--glass-edge),
+			0 1px 2px rgb(0 0 0 / 0.06),
+			0 6px 16px -6px rgb(0 0 0 / 0.14);
+		transition:
+			transform 160ms cubic-bezier(0.23, 1, 0.32, 1),
+			box-shadow 160ms ease-out,
+			background-color 160ms ease-out,
+			filter 160ms ease-out;
+	}
+	/* The rainbow rim. Where light bends through the edge of real glass it
+	   splits: a thin spectral fringe, brightest where the light comes from
+	   (top) and again opposite it, washing out to clear along the sides. A
+	   conic gradient on a 0.75px ring, cut out of a pseudo-element with a
+	   mask so the body stays the call site's colour. It turns on hover, as if
+	   the light moved. `position: relative` sits in this layer so any
+	   `absolute`/`fixed` the button already has (utility or scoped CSS) wins. */
+	.glass {
+		position: relative;
+		--glass-angle: 200deg;
+		--glass-fringe: 0.95;
+	}
+	.glass::before {
+		content: '';
+		position: absolute;
+		inset: 0;
+		border-radius: inherit;
+		padding: 0.75px;
+		pointer-events: none;
+		/* Hairline, like Apple's: the spectrum lives in two short arcs where the
+		   light strikes (top, and the corner opposite), and the rest of the ring
+		   is barely there. A wide band of colour reads as a toy, not as glass. */
+		background: conic-gradient(
+			from var(--glass-angle),
+			rgb(255 255 255 / 0.9),
+			rgb(255 170 215 / 0.55) 4%,
+			rgb(255 225 150 / 0.5) 8%,
+			rgb(150 240 210 / 0.45) 12%,
+			rgb(130 195 255 / 0.55) 16%,
+			rgb(255 255 255 / 0.12) 24%,
+			rgb(255 255 255 / 0.05) 45%,
+			rgb(255 255 255 / 0.6) 55%,
+			rgb(140 200 255 / 0.4) 59%,
+			rgb(255 175 220 / 0.35) 63%,
+			rgb(255 255 255 / 0.05) 72%,
+			rgb(255 255 255 / 0.05) 92%,
+			rgb(255 255 255 / 0.9)
+		);
+		-webkit-mask:
+			linear-gradient(#000 0 0) content-box,
+			linear-gradient(#000 0 0);
+		-webkit-mask-composite: xor;
+		mask:
+			linear-gradient(#000 0 0) content-box exclude,
+			linear-gradient(#000 0 0);
+		opacity: var(--glass-fringe);
+		transition: --glass-angle 700ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms ease-out;
+	}
+	.glass:hover:not(:disabled) {
+		--glass-angle: 250deg;
+		--glass-fringe: 1;
+	}
+	/* on a dark ground the fringe adds light, the way it does on a screen */
+	.dark .glass::before {
+		mix-blend-mode: plus-lighter;
+		--glass-fringe: 0.7;
+	}
+	.dark .glass:hover:not(:disabled)::before {
+		--glass-fringe: 0.9;
+	}
+	.glass:hover:not(:disabled) {
+		filter: brightness(1.04) saturate(1.05);
+		box-shadow:
+			inset 0 0.5px 0 var(--glass-rim),
+			inset 0 -1px 1px var(--glass-lip),
+			0 0 0 0.5px var(--glass-edge),
+			0 2px 4px rgb(0 0 0 / 0.07),
+			0 10px 22px -8px rgb(0 0 0 / 0.2);
+	}
+	.glass:active:not(:disabled) {
+		transform: scale(0.96);
+		filter: brightness(0.98);
+	}
+	.dark .glass {
+		--glass-rim: rgb(255 255 255 / 0.32);
+		--glass-ring: rgb(255 255 255 / 0.12);
+		--glass-edge: rgb(0 0 0 / 0.5);
+		--glass-lip: rgb(0 0 0 / 0.25);
+		background-color: rgb(255 255 255 / 0.08);
+		background-image:
+			radial-gradient(120% 80% at 50% -10%, rgb(255 255 255 / 0.16), transparent 55%),
+			linear-gradient(180deg, rgb(255 255 255 / 0.06), rgb(255 255 255 / 0) 60%);
+	}
+
+	/* Solid-tinted glass: a coloured button (primary, a confirm) is the same
+	   glass with colour in its body. The rim stays white, the lip deepens. */
+	.glass-tint {
+		--glass-rim: rgb(255 255 255 / 0.5);
+		--glass-ring: rgb(255 255 255 / 0.18);
+		--glass-lip: rgb(0 0 0 / 0.18);
+		--glass-edge: rgb(0 0 0 / 0.14);
+		background-image:
+			radial-gradient(120% 80% at 50% -10%, rgb(255 255 255 / 0.35), transparent 55%),
+			linear-gradient(180deg, rgb(255 255 255 / 0.12), rgb(0 0 0 / 0.06));
+	}
+	.dark .glass-tint {
+		--glass-rim: rgb(255 255 255 / 0.35);
+		--glass-ring: rgb(255 255 255 / 0.12);
+		background-image:
+			radial-gradient(120% 80% at 50% -10%, rgb(255 255 255 / 0.22), transparent 55%),
+			linear-gradient(180deg, rgb(255 255 255 / 0.08), rgb(0 0 0 / 0.1));
+	}
+	@media (prefers-reduced-transparency: reduce) {
+		.glass {
+			-webkit-backdrop-filter: none;
+			backdrop-filter: none;
+			background-color: var(--card);
+		}
+	}
 }
 
 /* Apple Liquid Glass Surface Enhancements */
@@ -298,7 +516,7 @@
 	}
 	body {
 		@apply min-h-dvh antialiased bg-background text-foreground;
-		font-weight: 500;
+		font-weight: var(--font-weight-medium);
 	}
 
 	/* svelte-sonner hardcodes its own font stack on the toaster root (a :global
@@ -316,13 +534,13 @@
 	textarea,
 	button,
 	select {
-		font-weight: 500;
+		font-weight: var(--font-weight-medium);
 	}
 	h1,
 	h2,
 	h3,
 	h4 {
-		font-weight: 700;
+		font-weight: var(--font-weight-bold);
 		letter-spacing: -0.015em;
 	}
 
@@ -397,9 +615,6 @@
 	/* 14 — skeleton loader and reveal */
 	--pulse-dur: 1000ms;
 	--pulse-min: 0.5;
-	--reveal-dur: var(--duration-slow);
-	--reveal-blur: 2px;
-	--reveal-ease: var(--ease-in-out);
 }
 
 /* 16 — tabs sliding. The bar is the existing glass capsule, so only the pill
@@ -447,7 +662,7 @@
    assumes both layers share a height; an order list does not know its height
    until the rows arrive, so the two halves are split: the skeleton owns the
    pulse, and the loaded list plays the content half of the cross-fade
-   (fade in + un-blur) as it mounts in the skeleton's place. */
+   (fade in) as it mounts in the skeleton's place. */
 .t-skel-skeleton > * {
 	animation: t-skel-pulse var(--pulse-dur) var(--ease-in-out) infinite;
 }
@@ -461,20 +676,31 @@
 	}
 }
 .t-skel-reveal {
-	/* No fill-mode: the animation runs at mount and leaves nothing behind. A
-	   lingering `filter: blur(0)` would keep making this element a containing
-	   block for any positioned descendant. */
-	animation: t-skel-reveal var(--reveal-dur) var(--reveal-ease);
+	animation: list-reveal var(--duration-quick) var(--ease-smooth-out);
 }
-@keyframes t-skel-reveal {
-	from {
-		opacity: 0;
-		filter: blur(var(--reveal-blur));
-	}
-	to {
-		opacity: 1;
-		filter: blur(0);
-	}
+@keyframes list-reveal {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+
+/* The browser remembers each measured card's height when it leaves the viewport. */
+[data-order-card] {
+	content-visibility: auto;
+	contain-intrinsic-block-size: auto 14rem;
+}
+
+.light-effects [data-order-card],
+.light-effects .order-surface,
+.light-effects .ops-header,
+.light-effects .ops-header [class*="backdrop-blur"] {
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
+}
+.light-effects .ops-header {
+	background-color: var(--card);
+}
+.light-effects .t-skel-reveal {
+	animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -486,5 +712,14 @@
 	}
 	.t-skel-reveal {
 		animation: none !important;
+	}
+}
+
+/* Sonner's toast × is 20px, too small to hit with a thumb. Unlayered and one
+   attribute more specific than the package's own rule, which is unlayered too. */
+@media (pointer: coarse) {
+	[data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-close-button] {
+		width: 28px;
+		height: 28px;
 	}
 }

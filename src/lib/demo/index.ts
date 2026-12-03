@@ -29,9 +29,12 @@ import {
 	demoRooms,
 	demoUser
 } from './fixtures';
+import { assignRoutes, filterByAssignee, seedAssignments } from './assign';
 
 // Mutable session state. Cloned so a reload is a clean slate.
 const orders: Order[] = structuredClone(demoOrders);
+// Order assignment: owners for the fixtures, and the handover routes.
+seedAssignments(orders);
 const reminders = structuredClone(demoReminders);
 const messages = structuredClone(demoMessages);
 const conversations = structuredClone(demoConversations);
@@ -129,7 +132,7 @@ const auth: Handler = ({ path, method }) => {
 /* ── reference data ───────────────────────────────────────────────────────── */
 
 const reference: Handler = ({ path, seg }) => {
-	if (path === '/public/cities') return ok(demoCities);
+	if (path === '/admin/shipments/cities' || path === '/public/cities') return ok(demoCities);
 	if (path.startsWith('/public/regions/')) return ok(demoRegions[Number(seg[2])] ?? []);
 	return undefined;
 };
@@ -145,6 +148,10 @@ const orderRoutes: Handler = ({ path, params, method, body, seg }) => {
 	// "failed delivery" when none failed.
 	if (path === '/admin/shipments' && method === 'GET') {
 		let rows = [...orders];
+		const from = params.get('dateFrom');
+		const to = params.get('dateTo');
+		if (from) rows = rows.filter((o) => Date.parse(o.createdAt) >= Date.parse(from));
+		if (to) rows = rows.filter((o) => Date.parse(o.createdAt) <= Date.parse(to));
 
 		const status = params.get('status');
 		if (status) {
@@ -160,6 +167,9 @@ const orderRoutes: Handler = ({ path, params, method, body, seg }) => {
 		}
 
 		if (params.get('returns') === '1') rows = rows.filter((o) => !!o.returnOrder);
+
+		// «لي» / «فرعي» on the paged tabs (order assignment).
+		rows = filterByAssignee(rows, params.get('assignee'));
 
 		// Channel: a reseller's storefront versus our own. Both directions are
 		// used — the dropship tab includes, the store tab excludes.
@@ -280,6 +290,8 @@ const orderRoutes: Handler = ({ path, params, method, body, seg }) => {
 		});
 	}
 
+	if (path === '/admin/shipments/delivery-fees') return ok({ carrier: 5000, local: 5000, by_city: { '8': 8000, '16': 8000, '6': 8000 } });
+
 	// The wallet snapshot is per carrier app account, not per operator.
 	if (path === '/admin/shipments/wallets')
 		return ok([
@@ -317,6 +329,42 @@ const orderRoutes: Handler = ({ path, params, method, body, seg }) => {
 	const order = findOrder(seg[2]);
 	if (!order) return fail('Order not found', 404);
 	const action = seg[3];
+
+	// Live stock per warehouse, made up but stable per SKU: one branch out of
+	// each third product, so the folded bars show both colours and grey.
+	if (action === 'erp-stock') {
+		const names = ['بابلون', 'مستودع رئيسي', 'كمب ساره'];
+		const items = (order.items ?? [])
+			.filter((it) => it.sku)
+			.map((it, i) => {
+				const seed = [...String(it.sku)].reduce((n, ch) => n + ch.charCodeAt(0), 0);
+				const branches = names.map((name, b) => ({
+					name,
+					qty: (i + b) % 3 === 2 ? 0 : ((seed * (b + 3)) % 40) + 1
+				}));
+				const total = branches.reduce((n, b) => n + b.qty, 0);
+				const needed = Number(it.quantity) || 1;
+				return { sku: it.sku, found: true, matchedBy: 'exact', total, enough: total >= needed, needed, branches };
+			});
+		const coveredBy = names.filter((n) =>
+			items.every((it) => (it.branches.find((b) => b.name === n)?.qty ?? 0) >= it.needed)
+		);
+		// The real endpoint answers at the top level, not under `data`.
+		return json({
+			success: true,
+			items,
+			branches: names,
+			suggestion: {
+				suggested: coveredBy[0] ?? null,
+				coveredBy,
+				splitRequired: !coveredBy.length,
+				perBranch: [],
+				unknown: [],
+				partial: false
+			},
+			checkedAt: new Date().toISOString()
+		});
+	}
 
 	if (!action) {
 		if (method === 'GET') return ok(order);
@@ -435,12 +483,87 @@ function orderConversationId(submissionId: string): string {
 	return id;
 }
 
+const demoGifs = [
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "rtDrv0YpuiVnedWH93",
+		"url": "https://media4.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/rtDrv0YpuiVnedWH93/giphy-downsized-medium.gif",
+		"previewUrl": "https://media4.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/rtDrv0YpuiVnedWH93/200w.webp",
+		"width": 480,
+		"height": 480,
+		"title": "Costume Happy Halloween GIF by Halloween Party"
+	},
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "I3wsrN9ndx11m",
+		"url": "https://media3.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/I3wsrN9ndx11m/giphy.gif",
+		"previewUrl": "https://media3.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/I3wsrN9ndx11m/200w.webp",
+		"width": 480,
+		"height": 270,
+		"title": "Angry Mark Cuban GIF"
+	},
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "W6bvE5QSSDZWOs1ocR",
+		"url": "https://media2.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/W6bvE5QSSDZWOs1ocR/giphy-downsized-medium.gif",
+		"previewUrl": "https://media2.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/W6bvE5QSSDZWOs1ocR/200w.webp",
+		"width": 480,
+		"height": 480,
+		"title": "Latino Ok GIF by PBS"
+	},
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "1ojn1S7BTXUry8elNi",
+		"url": "https://media1.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/1ojn1S7BTXUry8elNi/giphy-downsized-medium.gif",
+		"previewUrl": "https://media1.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/1ojn1S7BTXUry8elNi/200w.webp",
+		"width": 216,
+		"height": 216,
+		"title": "Will Ferrell GIF"
+	},
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "GR9fVPF7xWXAY",
+		"url": "https://media2.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/GR9fVPF7xWXAY/giphy.gif",
+		"previewUrl": "https://media2.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/GR9fVPF7xWXAY/200w.webp",
+		"width": 480,
+		"height": 270,
+		"title": "My Love Reaction GIF by i-love-you"
+	},
+	{
+		"kind": "gif",
+		"provider": "giphy",
+		"id": "Mm8cLPAifUSE8",
+		"url": "https://media3.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/Mm8cLPAifUSE8/giphy.gif",
+		"previewUrl": "https://media3.giphy.com/media/v1.Y2lkPThlYTNkNTI3cm9raWdwNWwxY3JlcW84cHNvNGE0ZGFlMHoybGwzeXF0ZjdkdHBheCZlcD12MV9naWZzX3RyZW5kaW5nJmN0PWc/Mm8cLPAifUSE8/200w.webp",
+		"width": 250,
+		"height": 250,
+		"title": "harry potter GIF"
+	}
+];
+
 const chat: Handler = ({ path, method, body, seg }) => {
 	if (!path.startsWith('/chat')) return undefined;
 	if (path === '/chat/users') return ok(demoOperators);
 	if (path === '/chat/conversations')
 		return ok({
-			conversations: conversations.filter((c) => c.kind !== 'ROOM'),
+			conversations: conversations.filter((c) => c.kind !== 'ROOM').map((c) => {
+				const order = c.order && findOrder(c.order.id);
+				if (!order || !c.order) return c;
+				return {
+					...c,
+					order: {
+						...c.order,
+						status: order.status,
+						erpInvoiceStatus: order.erpInvoiceStatus,
+						lockedById: order.lock?.by.id
+					}
+				};
+			}),
 			rooms: demoRooms,
 			roomId: demoRooms[0]?.id ?? null
 		});
@@ -450,6 +573,9 @@ const chat: Handler = ({ path, method, body, seg }) => {
 	if (path === '/chat/mentions') return ok([]);
 	if (path === '/chat/push/key') return ok({ enabled: false, publicKey: '' });
 	if (path.startsWith('/chat/push/subscribe')) return ok(null);
+	// GIF search: a few real GIPHY media URLs (they load without a key), the
+	// same handful for every query.
+	if (path === '/chat/gifs') return ok({ enabled: true, provider: 'giphy', gifs: demoGifs, nextOffset: null });
 
 	// GET /chat/order/:submissionId — the thread id, created on first open.
 	if (path.startsWith('/chat/order/')) {
@@ -464,9 +590,17 @@ const chat: Handler = ({ path, method, body, seg }) => {
 				conversationId: id,
 				authorId: demoUser.id,
 				body: String(body.body ?? ''),
+				media: body.gif ?? null,
 				createdAt: new Date().toISOString(),
 				author: demoOperators[0],
-				mentions: ((body.mentions as string[]) ?? []).map((userId) => ({ userId }))
+				mentions: ((body.mentions as string[]) ?? []).map((userId) => ({ userId })),
+				// The quote, as the server would attach it.
+				replyTo: (() => {
+					const o = (messages[id] ?? []).find((x) => x.id === body.replyToId) as
+						| { id: string; authorId: string; body: string | null; createdAt: string; author: { id: string; name: string } }
+						| undefined;
+					return o ? { id: o.id, authorId: o.authorId, body: o.body, createdAt: o.createdAt, author: o.author } : null;
+				})()
 			};
 			(messages[id] ??= []).push(msg as never);
 			const conv = conversations.find((c) => c.id === id);
@@ -509,7 +643,7 @@ const chat: Handler = ({ path, method, body, seg }) => {
 		return ok({ conversationId: id });
 	}
 
-	if (seg[1] === 'conversations') return ok(null); // read / lock / prune / passcode
+	if (seg[1] === 'conversations') return ok(null); // read / prune
 	if (seg[1] === 'messages') return ok(null); // edit / delete / pin
 	return undefined;
 };
@@ -554,7 +688,95 @@ const reminderRoutes: Handler = ({ path, params, method, body, seg }) => {
 	return ok(r);
 };
 
-const handlers: Handler[] = [auth, reference, orderRoutes, chat, reminderRoutes];
+/* ── drafts («مسودة») — the same contract as backend drafts.js, in memory ── */
+
+type DemoDraft = {
+	id: string;
+	data: Record<string, unknown>;
+	version: number;
+	createdAt: string;
+	updatedAt: string;
+	deletedAt: number | null;
+	converted: string | null;
+};
+const drafts = new Map<string, DemoDraft>();
+
+function draftView(d: DemoDraft) {
+	const data = d.data as Record<string, any>;
+	const items = Array.isArray(data.items) ? data.items : [];
+	const missing: string[] = [];
+	if (!String(data.phone ?? '').replace(/\D/g, '')) missing.push('الهاتف');
+	if (!data.city?.id) missing.push('المدينة');
+	if (!data.region?.id) missing.push('المنطقة');
+	if (!String(data.address ?? '').trim()) missing.push('العنوان');
+	if (!items.length) missing.push('المنتجات');
+	return {
+		id: d.id,
+		branchCode: '612',
+		customerName: data.name || null,
+		customerPhone: data.phone || null,
+		cityName: data.city?.name || null,
+		regionName: data.region?.name || null,
+		itemsCount: items.length,
+		total: Number(data.price) || 0,
+		version: d.version,
+		missing,
+		stale: Date.now() - Date.parse(d.updatedAt) > 7 * 86400_000,
+		createdBy: { id: demoUser.id, name: demoUser.name },
+		updatedBy: { id: demoUser.id, name: demoUser.name },
+		createdAt: d.createdAt,
+		updatedAt: d.updatedAt
+	};
+}
+
+const draftRoutes: Handler = ({ path, method, body, seg }) => {
+	if (!path.startsWith('/admin/shipments/drafts')) return undefined;
+	const live = () => [...drafts.values()].filter((d) => !d.deletedAt && !d.converted);
+	if (path === '/admin/shipments/drafts/count') return json({ success: true, count: live().length });
+	if (path === '/admin/shipments/drafts' && method === 'GET')
+		return ok(live().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).map(draftView));
+	const id = seg[3];
+	const d = drafts.get(id);
+	const action = seg[4];
+	if (!action && method === 'GET') {
+		if (!d || d.deletedAt) return fail('المسودة غير موجودة أو حُذفت', 404);
+		return ok({ ...draftView(d), data: d.data });
+	}
+	if (!action && method === 'PUT') {
+		const version = Number(body.version ?? 0);
+		const now = new Date().toISOString();
+		if (!d) {
+			if (version !== 0) return json({ success: false, code: 'GONE', error: 'حُذفت هذه المسودة' }, 410);
+			const nd: DemoDraft = { id, data: body.data as Record<string, unknown>, version: 1, createdAt: now, updatedAt: now, deletedAt: null, converted: null };
+			drafts.set(id, nd);
+			return json({ success: true, data: { id, version: 1, updatedAt: now } }, 201);
+		}
+		if (d.deletedAt) return json({ success: false, code: 'GONE', error: 'حُذفت هذه المسودة' }, 410);
+		if (d.version !== version)
+			return json({ success: false, code: 'CONFLICT', error: 'عُدّلت المسودة من شخص آخر', current: { version: d.version, updatedAt: d.updatedAt, updatedBy: demoUser.name, data: d.data } }, 409);
+		d.data = body.data as Record<string, unknown>;
+		d.version += 1;
+		d.updatedAt = now;
+		return ok({ id, version: d.version, updatedAt: now });
+	}
+	if (!action && method === 'DELETE') {
+		if (!d) return fail('المسودة غير موجودة أو حُذفت', 404);
+		d.deletedAt = Date.now();
+		return json({ success: true, undoMs: 60000 });
+	}
+	if (action === 'restore' && d) {
+		d.deletedAt = null;
+		return json({ success: true });
+	}
+	if (action === 'convert' && d) {
+		if (!d.converted) d.converted = `o-draft-${id.slice(0, 8)}`;
+		return ok({ submissionId: d.converted, id: d.converted, status: 'PENDING_REVIEW' });
+	}
+	return fail('not found', 404);
+};
+
+// assignRoutes before orderRoutes: /admin/shipments/team would otherwise be read as an order id.
+const handlers: Handler[] = [auth, reference, draftRoutes, assignRoutes(orders), orderRoutes, chat, reminderRoutes];
 
 /**
  * Answer one API call from the fixtures. `endpoint` is the path as api.ts

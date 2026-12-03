@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Card } from '$lib/components/ui/card';
-	import { Building2, MapPin, Package, CircleDollarSign, FileText, StickyNote, Tag, Loader2, AlertTriangle, CircleCheck, CircleX, Hourglass, Phone, X, Truck, MessageSquare, AtSign, Pin } from '@lucide/svelte';
+	import { Package, FileText, StickyNote, Tag, Loader2, AlertTriangle, CircleCheck, CircleX, Phone, X, Truck, MessageSquare, AtSign, Pin, Lock, Camera, Bike, Repeat, Undo2, Siren, Ellipsis, Copy as CopyIcon } from '@lucide/svelte';
 	import { erpAlertLabel, isErpAlertDismissed, dismissErpAlert } from '$lib/utils/erpAlert';
 	import WhatsAppIcon from '$lib/components/WhatsAppIcon.svelte';
 	import { formatPrice, formatPieces, formatCardDate, displayNotes, displayOpNotes, parseOpNotes } from '$lib/utils/format';
@@ -9,17 +9,32 @@
 	import { isVagueRegion } from '$lib/utils/region';
 	import { isWholesaleOrder, orderSource } from '$lib/utils/source';
 	import { customerTier } from '$lib/utils/customerTier';
-	import { resolveImage } from '$lib/utils/image';
+	import { lockedByOther, lockHides, lockLabel, lockAge, LOCK_FILLER } from '$lib/utils/lock';
 	import OrderQuickActions from './OrderQuickActions.svelte';
+	import ActionNode, { type FanAction } from './ActionNode.svelte';
+	import ElakMark from './ElakMark.svelte';
+	import HolderMark from './HolderMark.svelte';
+	import { handover } from '$lib/stores/handover.svelte';
+	import { isOpen as isOpenOrder } from '$lib/utils/assign';
+	import { ArrowRightLeft, UserRoundCheck } from '@lucide/svelte';
 	import { cn } from '$lib/utils';
-	import type { Order } from '$lib/api';
+	import { minuteClock, waitLabel } from '$lib/utils/minuteClock.svelte';
+	import { api, type Order, OPS_APP_BASE, PUBLIC_ORDER_ORIGIN } from '$lib/api';
+	import { auth } from '$lib/stores/auth.svelte';
+	import { contextMenu, type MenuItem } from '$lib/stores/contextMenu.svelte';
+	import { orderSlug } from '$lib/utils/orderSlug';
+	import { copyText } from '$lib/utils/haptic';
+	import { uiSound } from '$lib/utils/uiSound.svelte';
+	import { base } from '$app/paths';
+	import { toast } from 'svelte-sonner';
+	import { PanelLeftOpen, ExternalLink, Copy, Link2, MapPinned, Hash, LockOpen, Printer, FileSpreadsheet, Navigation } from '@lucide/svelte';
 
 	type Props = {
 		order: Order;
 		onclick?: () => void;
-		onQuickActionDone?: (movedTo?: 'approved' | 'history') => void;
+		onQuickActionDone?: (movedTo?: 'approved' | 'history', moved?: Order) => void;
 		/** Jump the list to a tab (toast "عرض" action on quick approve/reject). */
-		onGoToTab?: (tab: 'approved' | 'history') => void;
+		onGoToTab?: (tab: 'approved' | 'history') => void; // kept for callers; reject left the card
 		/** Highlight as the active row in the desktop master–detail split. */
 		selected?: boolean;
 		/** Show a status label badge — for mixed-status contexts (search, history). */
@@ -27,7 +42,11 @@
 		/** Newly arrived order from socket or polling. */
 		fresh?: boolean;
 	};
-	let { order, onclick, onQuickActionDone, onGoToTab, selected = false, showStatus = false, fresh = false }: Props = $props();
+	let { order, onclick, onQuickActionDone, selected = false, showStatus = false, fresh = false }: Props = $props();
+
+	// Set the moment a quick approve lands, and never cleared: the card is on its
+	// way out of «بانتظار» and the parent unmounts it a beat later.
+	let approvedFlash = $state(false);
 
 	// ERP invoice problems that need a person: blink on the card until dismissed.
 	const erpAlert = $derived(erpAlertLabel(order.erpInvoiceStatus));
@@ -38,7 +57,25 @@
 		erpAlertHidden = isErpAlertDismissed(order.id, order.erpInvoiceStatus);
 	});
 
+	// Claimed by somebody else. The card still shows what the order IS — city,
+	// price, items, the thumbnails — and stops at what it would take to ship it:
+	// the phone and the address never reached this browser, and the one-tap
+	// approve is gone, because tapping it would only produce a 423.
+	const lockedOther = $derived(lockedByOther(order));
+
 	const isPending = $derived(order.status === 'PENDING_REVIEW' || order.status === 'FAILED');
+
+	// Waiting time in the queue the card sits in: since it arrived while it
+	// waits for review, since approval while it waits to be packed.
+	const waitSince = $derived(
+		isPending
+			? order.createdAt
+			: order.status === 'APPROVED' || order.status === 'PACKED'
+				? (order.approvedAt ?? order.createdAt)
+				: null
+	);
+	const waited = $derived(waitLabel(waitSince, minuteClock.now));
+	const waitedLong = $derived(!!waited && waited.endsWith('ي'));
 	// An own-driver order still sitting with the driver: the card offers the one
 	// move it has (خرج للتوصيل) the same way a pending order offers approve.
 	const isLocalAssigned = $derived(
@@ -77,12 +114,145 @@
 	});
 	const contactWho = $derived(contact?.who === 'reseller' ? 'الموزع' : 'الزبون');
 	const isDropship = $derived(Boolean(order.suppressCustomerContact));
+	// A dropship parcel sent without its pack photo — the packer closed the
+	// photo step. Only from the day the step became part of packing: orders
+	// packed before it never had one to miss.
+	const PHOTO_STEP_SINCE = Date.parse('2026-09-24T00:00:00Z');
+	const missingPhoto = $derived(
+		isDropship &&
+			!order.packPhotoAt &&
+			['SENT_TO_CARRIER', 'SUCCESS', 'FAILED', 'COMPLETED_MANUAL'].includes(order.status) &&
+			!!order.packedAt &&
+			Date.parse(order.packedAt) >= PHOTO_STEP_SINCE
+	);
 	// The wholesaler's own restock. Read off storeName, not
 	// suppressCustomerContact — see isWholesaleOrder for why that flag is false
 	// on these and would find nothing.
 	const isWholesale = $derived(isWholesaleOrder(order));
 	// Carrier could not complete delivery and the parcel is still saveable.
 	const carrierStalled = $derived(order.shipment?.carrierClass === 'ATTENTION');
+	// The pack's send to Alwaseet failed: the order stays PACKED in the packing
+	// tab (lifecycle.js failStatus) and says why, until packing it again sends it.
+	const carrierSendError = $derived(
+		order.status === 'PACKED' && order.shipment?.status === 'FAILED'
+			? String((order.shipment.apiResponse as { error?: string } | null)?.error || 'فشل الإرسال إلى الوسيط')
+			: ''
+	);
+
+	/**
+	 * Right-click on the card: what an operator otherwise opens the order for.
+	 *
+	 * Nothing here ships, cancels or rejects — those stay behind the order's own
+	 * buttons, where they ask. What is here is getting at the order (open it,
+	 * open it beside the list), taking its facts away (number, link, phone,
+	 * address, tracking), reaching the person it belongs to, and the two moves
+	 * that are cheap to undo or ask first (claim it, print its label).
+	 *
+	 * Built from the same rules as the card: the contact is `contact` (so a
+	 * dropship order reaches the reseller, never their customer), and an order
+	 * someone else has claimed offers no phone or address — they never reached
+	 * this browser.
+	 */
+	const LOCKABLE = ['PENDING_REVIEW', 'PENDING', 'PROCESSING', 'APPROVED', 'PACKED', 'FAILED'];
+
+	async function copy(text: string, what: string) {
+		if (await copyText(text)) toast.success(`نُسخ ${what}`);
+	}
+
+	async function claim(lock: boolean) {
+		const t = toast.loading(lock ? 'جاري الحجز…' : 'جاري فك الحجز…');
+		try {
+			const res = lock ? await api.lockOrder(order.id) : await api.unlockOrder(order.id);
+			uiSound.cue(lock ? 'lock' : 'unlock');
+			toast.success(res.message || (lock ? 'تم حجز الطلب لك' : 'تم فك الحجز'), { id: t });
+			onQuickActionDone?.();
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		}
+	}
+
+	async function print(local: boolean) {
+		// Paper comes out of a machine in another room, with no undo: one more
+		// question, the same caution the order page's two-tap print has.
+		if (!confirm(local ? 'طباعة ملصق الطلب على طابعة الفرع؟' : 'طباعة وصل الوسيط على طابعة الفرع؟')) return;
+		const t = toast.loading('جاري إرسال أمر الطباعة…');
+		try {
+			if (local) await api.printLocalLabel(order.id);
+			else await api.reprint(order.id);
+			toast.success('تم إرسال أمر الطباعة إلى الطابعة', { id: t });
+		} catch (err) {
+			toast.error((err as Error).message, { id: t });
+		}
+	}
+
+	function menuItems(): MenuItem[] {
+		const slug = orderSlug(order);
+		const ref = order.submissionId;
+		const ship = order.shipment;
+		const canAct = auth.user?.role === 'ADMIN' || auth.user?.role === 'OPERATOR';
+		const isLocal = ship?.carrierMethod === 'LOCAL';
+		const track = ship?.trackingToken ? `${PUBLIC_ORDER_ORIGIN}/track/${ship.trackingToken.slice(0, 13)}` : '';
+		const phone = lockedOther
+			? null
+			: isDropship
+				? order.resellerPhone
+					? { num: order.resellerPhone, who: 'الموزع' }
+					: null
+				: order.customerPhone
+					? { num: order.customerPhone, who: 'الزبون' }
+					: null;
+		const address = lockedOther
+			? ''
+			: [order.cityName, order.regionName, order.fullAddress].filter(Boolean).join(' - ');
+		const invoice = order.erpInvoiceUrl || ship?.erpInvoiceUrl;
+		return [
+			{ heading: order.customerName || 'طلب', sub: ref ?? undefined },
+			{ label: 'فتح الطلب', icon: PanelLeftOpen, onSelect: () => onclick?.() },
+			{
+				label: 'فتح في نافذة جديدة',
+				icon: ExternalLink,
+				onSelect: () => window.open(`${base}/order/${slug}/`, '_blank', 'noopener')
+			},
+			{ separator: true },
+			...(contact && !lockedOther
+				? [
+						contact.mode === 'wa'
+							? { label: `واتساب ${contactWho}`, icon: WhatsAppIcon, onSelect: () => window.open(whatsappHref(contact.num), '_blank', 'noopener') }
+							: { label: `اتصال بـ${contactWho}`, icon: Phone, onSelect: () => (location.href = `tel:${contact.num}`) }
+					]
+				: []),
+			{ separator: true },
+			...(ref ? [{ label: 'نسخ رقم الطلب', icon: Hash, hint: ref, onSelect: () => copy(ref, 'رقم الطلب') }] : []),
+			{ label: 'نسخ رابط الطلب', icon: Link2, onSelect: () => copy(`${OPS_APP_BASE}/order/${slug}/`, 'رابط الطلب') },
+			...(phone ? [{ label: `نسخ هاتف ${phone.who}`, icon: Copy, hint: phone.num, onSelect: () => copy(phone.num, 'الرقم') }] : []),
+			...(address ? [{ label: 'نسخ العنوان', icon: MapPinned, onSelect: () => copy(address, 'العنوان') }] : []),
+			...(ship?.trackingNumber ? [{ label: 'نسخ رقم الشحنة', icon: Truck, hint: ship.trackingNumber, onSelect: () => copy(ship.trackingNumber!, 'رقم الشحنة') }] : []),
+			...(track
+				? [
+						{ label: 'صفحة التتبع', icon: Navigation, onSelect: () => window.open(track, '_blank', 'noopener') },
+						{ label: 'نسخ رابط التتبع', icon: Link2, onSelect: () => copy(track, 'رابط التتبع') }
+					]
+				: []),
+			{ separator: true },
+			...(canAct && !order.lock && LOCKABLE.includes(order.status)
+				? [{ label: 'حجز الطلب', icon: Lock, onSelect: () => claim(true) }]
+				: []),
+			...(canAct && order.lock?.mine ? [{ label: 'فك الحجز', icon: LockOpen, onSelect: () => claim(false) }] : []),
+			// Order assignment: a mark, cheap to undo, so it belongs here.
+			...(canAct && isOpenOrder(order) && !lockedOther
+				? [
+						{ label: 'تحويل إلى…', icon: ArrowRightLeft, onSelect: () => handover.openFor(order) },
+						...(order.assignment?.to?.id !== auth.user?.id
+							? [{ label: 'خذه لي', icon: UserRoundCheck, onSelect: () => handover.takeNow(order, document.querySelector<HTMLElement>(`[data-holder-for="${order.id}"]`)) }]
+							: [])
+					]
+				: []),
+			...(canAct && !lockedOther && ((ship?.trackingNumber && ship.carrierMethod !== 'APP_STICKER') || isLocal)
+				? [{ label: isLocal ? 'طباعة الملصق…' : 'طباعة الوصل…', icon: Printer, onSelect: () => print(isLocal) }]
+				: []),
+			...(invoice ? [{ label: 'فاتورة الـERP', icon: FileSpreadsheet, onSelect: () => window.open(invoice, '_blank', 'noopener') }] : [])
+		];
+	}
 	// Bound to a preprinted Alwaseet sticker (printerless branch) rather than a
 	// printed label — flagged so it's distinguishable at a glance.
 	const isSticker = $derived(order.shipment?.carrierMethod === 'APP_STICKER');
@@ -114,358 +284,322 @@
 	// was reading as "when this was ordered".
 	const cardDate = $derived(formatCardDate(order.createdAt));
 
-	// Item-image glimpse: up to 3 product thumbnails on the card so the operator
-	// gets the gist without opening the order. Tapping a thumb just opens the
-	// order like the rest of the card (no zoom).
-	const thumbs = $derived(
-		(order.items ?? [])
-			.map((it) => resolveImage(it.imageUrl))
-			.filter((u): u is string => Boolean(u))
-	);
-	const thumbsShown = $derived(thumbs.slice(0, 3));
-	const thumbsMore = $derived((order.items?.length ?? 0) - thumbsShown.length);
+
+	/**
+	 * The fan in the card's corner (ActionNode, Bencho's Action node): the four
+	 * things an operator does to an order without opening it, chosen by where
+	 * the order stands. The right-click menu still carries everything; this is
+	 * the short list a hover offers. Same rule as the menu — nothing here ships,
+	 * cancels or rejects, and printing asks first.
+	 */
+	const fanActions = $derived.by((): FanAction[] => {
+		const ref = order.submissionId;
+		const ship = order.shipment;
+		const slug = orderSlug(order);
+		const canAct = auth.user?.role === 'ADMIN' || auth.user?.role === 'OPERATOR';
+		const track = ship?.trackingToken ? `${PUBLIC_ORDER_ORIGIN}/track/${ship.trackingToken.slice(0, 13)}` : '';
+		const sent = ['SENT_TO_CARRIER', 'SUCCESS', 'FAILED', 'COMPLETED_MANUAL', 'CANCELLED', 'REJECTED'].includes(order.status) && !isPending;
+		const all: Record<string, FanAction | null> = {
+			contact:
+				contact && !lockedOther
+					? contact.mode === 'wa'
+						? { id: 'contact', label: `واتساب ${contactWho}`, icon: WhatsAppIcon, onSelect: () => window.open(whatsappHref(contact.num), '_blank', 'noopener') }
+						: { id: 'contact', label: `اتصال بـ${contactWho}`, icon: Phone, tone: 'text-sky-600 dark:text-sky-400', onSelect: () => (location.href = `tel:${contact.num}`) }
+					: null,
+			claim:
+				canAct && !order.lock && LOCKABLE.includes(order.status)
+					? { id: 'claim', label: 'حجز الطلب', icon: Lock, onSelect: () => claim(true) }
+					: canAct && order.lock?.mine
+						? { id: 'claim', label: 'فك الحجز', icon: LockOpen, onSelect: () => claim(false) }
+						: null,
+			print:
+				canAct && !lockedOther && ((ship?.trackingNumber && ship.carrierMethod !== 'APP_STICKER') || isLocal)
+					? { id: 'print', label: isLocal ? 'طباعة الملصق' : 'طباعة الوصل', icon: Printer, onSelect: () => print(isLocal) }
+					: null,
+			ref: ref ? { id: 'ref', label: 'نسخ رقم الطلب', icon: Hash, onSelect: () => copy(ref, 'رقم الطلب') } : null,
+			tracking: ship?.trackingNumber
+				? { id: 'tracking', label: 'نسخ رقم الشحنة', icon: CopyIcon, onSelect: () => copy(ship.trackingNumber!, 'رقم الشحنة') }
+				: null,
+			trackPage: track ? { id: 'trackPage', label: 'صفحة التتبع', icon: Navigation, onSelect: () => window.open(track, '_blank', 'noopener') } : null,
+			window: { id: 'window', label: 'فتح في نافذة جديدة', icon: ExternalLink, onSelect: () => window.open(`${base}/order/${slug}/`, '_blank', 'noopener') },
+			link: { id: 'link', label: 'نسخ رابط الطلب', icon: Link2, onSelect: () => copy(`${OPS_APP_BASE}/order/${slug}/`, 'رابط الطلب') },
+			handover:
+				canAct && isOpenOrder(order) && !lockedOther
+					? { id: 'handover', label: 'تحويل', icon: ArrowRightLeft, onSelect: () => handover.openFor(order) }
+					: null
+		};
+		const order_ = isPending
+			? ['contact', 'claim', 'handover', 'ref']
+			: sent
+				? ['contact', 'tracking', 'trackPage', 'print']
+				: ['contact', 'handover', 'print', 'claim'];
+		// Whatever a state lacks (no phone, someone else's claim) is filled from
+		// the always-there moves, so the fan keeps its shape.
+		const picked: FanAction[] = [];
+		for (const id of [...order_, 'ref', 'window', 'link']) {
+			const a = all[id];
+			if (a && !picked.some((p) => p.id === a.id)) picked.push(a);
+			if (picked.length === 4) break;
+		}
+		return picked;
+	});
+
+	/**
+	 * The mark at the card's start (Bencho's service badge): what KIND of order
+	 * this is, in the colour the old card spent on its whole border — dropship
+	 * teal, wholesale violet, our driver cyan, a sticker indigo. The status dot
+	 * rides on its corner.
+	 */
+
+	/**
+	 * ONE line for whatever needs a person, most urgent first; the rest are
+	 * counted beside it. The old card stacked every one of these as its own
+	 * block, which is what made it tall. The customer's note is not in this
+	 * queue — it is an instruction for the parcel, read at packing, so it keeps
+	 * a line of its own whenever there is one.
+	 */
+	const customerNote = $derived(displayNotes(order.notes));
+	type Attn = { key: string; text: string; cls: string; tone?: string; icon: typeof AlertTriangle; dismiss?: boolean };
+	const attention = $derived.by((): Attn[] => {
+		const out: Attn[] = [];
+		// The words stay ink; a failure is told by a red glyph and darker text,
+		// a caution by an amber glyph.
+		const red = 'text-foreground';
+		const amber = 'text-foreground/85';
+		const R = 'text-rose-600 dark:text-rose-400';
+		const A = 'text-amber-600 dark:text-amber-400';
+		if (order.duplicateOf?.type === 'exact') out.push({ key: 'dup', text: 'طلب مكرر — نفس المعلومات خلال 24 ساعة', cls: red, tone: R, icon: AlertTriangle });
+		if (carrierSendError) out.push({ key: 'send', text: `لم يُرسل — ${carrierSendError}`, cls: red, tone: R, icon: Siren });
+		if (carrierStalled) out.push({ key: 'stall', text: order.shipment?.alwaseetStatusName || 'تعذّر التسليم', cls: red, tone: R, icon: Siren });
+		if (order.customerConfirmation === 'CANCELLED') out.push({ key: 'cxl', text: 'ألغى الزبون', cls: red, tone: R, icon: CircleX });
+		if (order.erpInvoiceStatus === 'FAILED') out.push({ key: 'erp', text: 'فشل الفاتورة', cls: red, tone: R, icon: AlertTriangle });
+		else if (erpAlert && !erpAlertHidden) out.push({ key: 'erpAlert', text: erpAlert, cls: amber + ' animate-erp-blink', tone: A, icon: AlertTriangle, dismiss: true });
+		// The customer's words for the parcel — after the failures, before the talk.
+		if (customerNote) out.push({ key: 'note', text: customerNote, cls: 'text-foreground', tone: A, icon: FileText });
+		if (vagueRegion) out.push({ key: 'region', text: 'منطقة غير محددة — صحّحها قبل الإرسال', cls: amber, tone: A, icon: AlertTriangle });
+		if (order.chat?.mentionsMe) out.push({ key: 'chat', text: `${order.chat.author}: ${order.chat.body}`, cls: amber, tone: A, icon: AtSign });
+		if (opNote) out.push({ key: 'op', text: opNoteBody || opNote, cls: red, tone: R, icon: StickyNote });
+		if (order.chat && !order.chat.mentionsMe)
+			out.push({
+				key: 'chat',
+				text: `${order.chat.author}: ${order.chat.body}`,
+				cls: cn('text-muted-foreground', (order.chat.unread || order.chat.pinned) && 'text-foreground/85 font-bold'),
+				icon: order.chat.pinned ? Pin : MessageSquare
+			});
+		if (missingPhoto) out.push({ key: 'photo', text: 'أُرسل بدون صورة التجهيز', cls: amber, tone: A, icon: Camera });
+		if (order.duplicateOf && order.duplicateOf.type !== 'exact') out.push({ key: 'dup2', text: 'للزبون طلب آخر خلال اليومين الماضيين', cls: amber, tone: A, icon: AlertTriangle });
+		return out;
+	});
+	const mark = $derived.by(() => {
+		// The title carries what the face no longer says: the source, the
+		// sticker or driver, and the customer's standing.
+		const facts = [
+			source.label,
+			isSticker ? `ملصق ${order.shipment?.stickerLabelId || order.shipment?.trackingNumber}` : '',
+			isLocal ? `مندوب: ${order.shipment?.localDriverName || 'محلي'}` : '',
+			order.preStickerId && !isSticker ? `ملصق محجوز ${order.preStickerId}` : '',
+			tier ? `${tier.label} · ${tier.count}` : ''
+		].filter(Boolean).join(' · ');
+		// Where the order came from, as a logo: ES for the reseller platform,
+		// the storefront's own icon, OPS for an order typed in this panel.
+		// Wholesale is the same platform restocking a reseller, so it wears ES
+		// too, on violet, so the two channels still read apart down the list.
+		const store = (order.storeName ?? '').toLowerCase();
+		if (isDropship) return { es: true, cls: 'bg-[#07545a] text-[#8fe3cf]', title: facts };
+		if (isWholesale) return { es: true, cls: 'bg-violet-600 text-violet-100', title: facts };
+		if (store === 'g-star' || store === 'gstar' || store === 'gstar1959') return { src: `${base}/brands/gstar.png`, cls: 'bg-white', title: facts };
+		if (store === 'bytefi') return { src: `${base}/brands/bytefi.png`, cls: 'bg-white', title: facts };
+		if (!order.storeName && order.source === 'ADMIN_PANEL') return { src: `${base}/icons/icon-192.png`, cls: 'bg-[#1f1f1f]', title: facts };
+		if (isLocal) return { icon: Bike, cls: 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300', title: facts };
+		if (isSticker || order.preStickerId) return { icon: Tag, cls: 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300', title: facts };
+		if (order.shipment?.trackingNumber) return { icon: Truck, cls: 'bg-foreground/[0.05] text-foreground/70', title: facts };
+		return { icon: Package, cls: 'bg-foreground/[0.05] text-foreground/70', title: facts };
+	});
 </script>
 
-<!-- data-order-card: the chat walkthrough points at the first one of these. -->
+<!-- data-order-card: the chat walkthrough points at the first one of these.
+     The slim card (2026-11-20): two lines — who and how much, then where and
+     how long — and one more only when something needs a person. Everything
+     else is on the order, in the right-click menu, or in the fan that opens
+     from the far corner (ActionNode, Bencho's Action node). -->
+<ActionNode actions={fanActions} corner={16}>
 <Card
 	data-order-card
 	class={cn(
-		'apple-press relative cursor-pointer overflow-hidden rounded-2xl p-3.5 transition-all duration-150 ease-out',
-		'bg-white/78 dark:bg-card/75 backdrop-blur-2xl backdrop-saturate-200',
-		'border border-black/[0.08] dark:border-white/[0.12]',
-		'ring-1 ring-inset ring-white/90 dark:ring-white/[0.08]',
-		'shadow-[0_1px_3px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)]',
-		'dark:shadow-[0_4px_16px_rgba(0,0,0,0.35),0_12px_32px_rgba(0,0,0,0.25),inset_0_1px_0_0_rgba(255,255,255,0.12)]',
-		'hover:bg-white/92 dark:hover:bg-card/85 hover:border-black/15 dark:hover:border-white/20',
-		'hover:shadow-[0_4px_12px_rgba(0,0,0,0.08),0_16px_36px_rgba(0,0,0,0.12)]',
-		isDropship && 'border-amber-400/40 bg-amber-400/10 dark:bg-amber-400/[0.08]',
-		// Purple to dropship's gold, at the same weight, so the two reseller
-		// channels are told apart across a scrolling list before either label is
-		// read. The two are mutually exclusive: an order carries one storeName.
-		isWholesale && 'border-violet-400/45 bg-violet-400/10 dark:bg-violet-400/[0.08]',
-		fresh && 'animate-arrival-pulse ring-2 ring-emerald-500/80 bg-emerald-500/15',
-		selected && 'ring-primary ring-2 border-primary/50 bg-primary/10 dark:border-primary/60 dark:bg-primary/20 dark:ring-primary/80'
+		'relative cursor-pointer gap-0 overflow-hidden rounded-2xl px-3 py-2.5',
+		'bg-card ring-0 border border-black/[0.06] dark:border-white/[0.08]',
+		'shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-[box-shadow,border-color,background-color] duration-200 ease-out',
+		'hover:border-black/[0.09] hover:shadow-[0_1px_2px_rgb(0_0_0/0.04),0_10px_28px_-14px_rgb(0_0_0/0.22)] dark:hover:border-white/[0.14]',
+		// A held order reads as parked, not as a problem: dashed border, no tint.
+		lockedOther && 'border-dashed border-slate-400/60 dark:border-slate-500/60',
+		fresh && 'animate-arrival-pulse ring-2 ring-emerald-500/70',
+		approvedFlash && 'animate-card-approved ring-2 ring-emerald-500/70',
+		selected && 'border-transparent bg-primary/[0.035] ring-2 ring-primary/70 dark:bg-primary/[0.08]'
 	)}
 	{onclick}
+	oncontextmenu={(e: MouseEvent) => contextMenu.open(e, menuItems())}
 >
-	<div class="flex items-start justify-between gap-2">
-		<div class="flex min-w-0 flex-1 items-center gap-1.5">
-			<span class="size-2 shrink-0 rounded-full {statusDotClass(order.status)}"></span>
-			<!-- On a dropship order the headline name is the RESELLER. The order is
-			     theirs; the person it ships to is a detail of theirs, and it is the
-			     reseller an operator has to recognise, chase and phone. Their
-			     customer's name is on the detail screen with the address it belongs
-			     to. -->
-			<p class="truncate font-semibold">
-				{(isDropship ? order.resellerName : order.customerName) || order.customerName || '-'}
-			</p>
-			<span
-				class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap {source.class}"
-				title={isDropship
-					? 'طلب دروبشيب — الاسم هو الموزع'
-					: isWholesale
-						? 'طلب جملة — الموزع يشتري لنفسه، والشحنة تصله هو'
-						: 'مصدر الطلب'}
-			>
-				{source.label}
+	{#if approvedFlash}
+		<!-- Says what happened and where the card is going, over the card itself —
+		     the toast is at the far end of the screen and gets missed. -->
+		<div class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-emerald-500/15 backdrop-blur-[2px]">
+			<span class="glass glass-tint animate-pop-in inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3 py-1.5 text-sm font-bold text-white">
+				<CircleCheck class="size-4" /> للتجهيز
 			</span>
-			{#if tier}
-				<span
-					class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap {tier.class}"
-					title="عدد الطلبات المكتملة السابقة: {tier.count}"
-				>
-					{tier.label} · {tier.count}
-				</span>
-			{/if}
 		</div>
-		<div class="flex shrink-0 flex-col items-end gap-0.5">
-			<span class="text-foreground/80 text-xs tabular-nums" dir="ltr">{cardDate.time}</span>
-			<span class="text-muted-foreground text-[11px]">{cardDate.relDay}</span>
-			{#if showStatus}
-				{@const badge = statusBadgeProps(order.status)}
-				<span class="rounded-full border px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap {badge.class}">
-					{badge.label}
-				</span>
-			{/if}
-		</div>
-	</div>
+	{/if}
 
-	<div class="mt-1.5 flex items-center gap-2">
-		<div class="text-muted-foreground flex min-w-0 flex-1 items-center gap-1 text-sm">
-			<Building2 class="size-3.5 shrink-0" />
-			<span class="truncate">
-				{order.cityName || '-'}{order.regionName ? ` — ${order.regionName}` : ''}
-			</span>
-		</div>
-		{#if vagueRegion}
-			<span class="shrink-0 rounded-md border-2 border-amber-500 bg-amber-500/15 px-2 py-0.5 text-xs font-bold text-amber-600 dark:text-amber-400">
-				⚠️ منطقة غير محددة
-			</span>
-		{/if}
-		{#if order.returnOrder || order.replacement}
-			<span class="shrink-0 rounded-md border-2 border-orange-500 bg-orange-500/15 px-2 py-0.5 text-xs font-bold text-orange-600 dark:text-orange-400">
-				🔄 استبدال
-			</span>
-		{/if}
-		{#if isSticker}
-			<span
-				class="shrink-0 rounded-md bg-indigo-600 px-2 py-0.5 text-sm font-bold text-white tabular-nums shadow-sm dark:bg-indigo-500"
-				title="طلب مرتبط بملصق مطبوع مسبقاً"
-			>
-				🏷️ ملصق {order.shipment?.stickerLabelId || order.shipment?.trackingNumber}
-			</span>
-		{:else if isLocal}
-			<span
-				class="shrink-0 rounded-md bg-cyan-600 px-2 py-0.5 text-xs font-bold text-white shadow-sm dark:bg-cyan-500"
-				title={order.shipment?.localDriverName ? `مندوب محلي: ${order.shipment.localDriverName}` : 'توصيل محلي'}
-			>
-				🏍️ {order.shipment?.localDriverName || 'مندوب محلي'}
-			</span>
-		{:else if order.preStickerId}
-			<!-- Sticker reserved at creation but not yet sent to the carrier — so a
-			     printerless operator can match the shelf parcel before packing. -->
-			<span
-				class="shrink-0 rounded-md border-2 border-dashed border-indigo-400 bg-indigo-500/10 px-2 py-0.5 text-sm font-bold tabular-nums text-indigo-700 dark:text-indigo-300"
-				title="ملصق محجوز مسبقاً — لم يُرسل بعد"
-			>
-				🏷️ {order.preStickerId}
-			</span>
-		{/if}
-		<!-- The carrier tried and could not deliver. Our own status still reads
-		     "أُرسل" and will keep reading it until the parcel is written off, so
-		     without this the card looks healthy. Red, not amber: amber is the
-		     dropship wash on this very card and would disappear into it. -->
-		{#if carrierStalled}
-			<span
-				class="shrink-0 rounded-md border-2 border-red-500 bg-red-500/15 px-2 py-0.5 text-xs font-bold text-red-600 dark:text-red-400"
-				title={order.shipment?.alwaseetIssueNotes || 'المندوب لم يتمكن من التسليم'}
-			>
-				🚨 {order.shipment?.alwaseetStatusName || 'تعذّر التسليم'}
-			</span>
-		{/if}
-	</div>
+	<div class="flex items-center gap-3">
+		<!-- The mark: where the order came from, as that channel's own logo —
+		     ES (the reseller platform), GSTAR, Bytefi, OPS (typed in the panel) —
+		     or a glyph for the rest, with its status on the corner. -->
+		<!-- Wearing its owner's face on the corner (HolderMark, order assignment):
+		     rest on the pair and it unfolds; click the face to hand the order on. -->
+		<HolderMark {order} {fresh}>
+			{#snippet logo()}
+				<span class="relative grid size-9 shrink-0 place-items-center rounded-[10px] {mark.cls}" title={mark.title}>
+					{#if mark.es}
+						<ElakMark class="w-[62%]" />
+					{:else if mark.src}
+						<img src={mark.src} alt="" draggable="false" class="size-full rounded-[10px] object-cover" />
+						<!-- a hairline so a white logo tile holds its edge on a white card -->
+						<span class="pointer-events-none absolute inset-0 rounded-[10px] ring-1 ring-black/[0.07] ring-inset dark:ring-white/10"></span>
+					{:else if mark.icon}
+						<mark.icon class="size-[17px]" strokeWidth={1.75} />
+					{/if}
+					<span class="ring-card absolute -start-0.5 -top-0.5 size-2 rounded-full ring-2 {statusDotClass(order.status)}"></span>
+				</span>
+			{/snippet}
+		</HolderMark>
 
-	<div class="mt-2 flex items-end justify-between gap-2">
-		<div class="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-			<span class="inline-flex items-center gap-1">
-				<Package class="size-3.5" />
-				{formatPieces(order.itemsNumber)}
-			</span>
-			<span class="text-foreground inline-flex items-center gap-1 font-medium">
-				<CircleDollarSign class="size-3.5" />
-				{formatPrice(order.price)} د.ع
-				{#if order.discountCode}
-					<Tag class="size-3" />
-				{/if}
-				<!-- Delivery was waived by the storefront: the total is short on
-				     purpose, which matters when scanning a list of prices. -->
-				{#if order.freeDelivery}
-					<Truck class="size-3 text-emerald-600 dark:text-emerald-400" />
-				{/if}
-			</span>
-			{#if order.shipment?.trackingNumber}
-				<span class="inline-flex items-center gap-1" dir="ltr">
-					<MapPin class="size-3.5" />
-					{order.shipment.trackingNumber}
-				</span>
-			{/if}
-			{#if order.erpInvoiceStatus === 'QUEUED' || order.erpInvoiceStatus === 'PROCESSING'}
-				<span class="inline-flex items-center gap-1 rounded-full bg-blue-500/15 px-2 py-0.5 font-medium text-blue-600 dark:text-blue-400">
-					<Loader2 class="size-3 animate-spin" /> الفاتورة قيد الإنشاء
-				</span>
-			{:else if order.erpInvoiceStatus === 'FAILED'}
-				<span class="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-medium text-rose-600 dark:text-rose-400">
-					<AlertTriangle class="size-3" /> فشل الفاتورة
-				</span>
-			{:else if erpAlert && !erpAlertHidden}
-				<!-- The invoice exists in the ERP and is wrong — blinks until someone
-				     acknowledges it. Dismissing is local and only silences the card;
-				     the order screen keeps showing the problem until it is fixed. -->
-				<span
-					class="animate-erp-blink inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 font-bold text-amber-700 dark:text-amber-400"
-				>
-					<AlertTriangle class="size-3 shrink-0" />
-					{erpAlert}
-					<button
-						type="button"
-						aria-label="إخفاء التنبيه"
-						class="ms-0.5 rounded-full p-0.5 opacity-70 hover:opacity-100 active:opacity-50"
-						onclick={(e) => {
-							e.stopPropagation(); // never open the order from the dismiss button
-							dismissErpAlert(order.id, order.erpInvoiceStatus);
-							erpAlertHidden = true;
-						}}
+		<div class="min-w-0 flex-1">
+			<div class="flex items-baseline gap-2">
+				<!-- On a dropship order the headline name is the RESELLER: the order is
+				     theirs, and it is the reseller an operator has to recognise, chase
+				     and phone. -->
+				<p class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">
+					{(isDropship ? order.resellerName : order.customerName) || order.customerName || '-'}
+				</p>
+				{#if order.lock}
+					<!-- Who holds it. The name is the point: an operator who cannot touch
+					     the order needs a person to go and ask. -->
+					<span
+						class={cn('inline-flex min-w-0 shrink items-center gap-1 text-[11px] font-medium', order.lock.mine ? 'text-sky-700 dark:text-sky-300' : 'text-muted-foreground')}
+						title={[lockLabel(order.lock), lockAge(order.lock), order.lock.note].filter(Boolean).join(' · ')}
 					>
-						<X class="size-3" />
-					</button>
+						<Lock class="size-3 shrink-0" /><span class="truncate">{order.lock.mine ? 'لك' : order.lock.by.name}</span>
+					</span>
+				{/if}
+				<span class="flex-1"></span>
+				<span class="shrink-0 text-[15px] font-semibold tabular-nums tracking-[-0.01em]">
+					{#if lockHides(order, 'price')}
+						<span class="pointer-events-none blur-[4px] opacity-70 select-none" aria-hidden="true">{LOCK_FILLER.price}</span>
+					{:else}
+						{formatPrice(order.price)}
+					{/if}
+					<span class="text-muted-foreground ms-0.5 text-[11px] font-normal">د.ع</span>
 				</span>
-			{/if}
+			</div>
 
-			{#if order.customerConfirmation === 'CONFIRMED'}
-				<span class="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-400"><CircleCheck class="animate-approve-beat size-3" /> أكد الزبون</span>
-			{:else if order.customerConfirmation === 'CANCELLED'}
-				<span class="animate-reject-shake inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-medium text-rose-600 dark:text-rose-400"><CircleX class="animate-pop-in size-3" /> ألغى الزبون</span>
-			{:else if order.customerConfirmation === 'NO_RESPONSE'}
-				<span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-600 dark:text-amber-400"><Hourglass class="size-3" /> لا رد من الزبون</span>
-			{:else if order.customerConfirmation === 'PENDING'}
-				<span class="animate-wait-pulse inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 font-medium text-sky-600 dark:text-sky-400"><Hourglass class="size-3" /> بانتظار تأكيد الزبون</span>
-			{/if}
-		</div>
-
-		<div class="flex shrink-0 items-center">
-			{#if contact}
-				<!-- Rounded square + tinted (not a solid circle) so it can't be mistaken
-				     for the round approve button next to it. Falls back to a call link
-				     when no number on the order has WhatsApp. -->
-				{#if contact.mode === 'tel'}
-					<a
-						href="tel:{contact.num}"
-						onclick={(e) => e.stopPropagation()}
-						aria-label="اتصال ب{contactWho}"
-						class="inline-flex min-h-10 flex-col items-center justify-center gap-0.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-1.5 py-1 transition-colors hover:bg-sky-500/20 active:bg-sky-500/30"
+			<div class="text-muted-foreground mt-0.5 flex items-center gap-1.5 text-[12.5px]">
+				<span class="flex min-w-0 flex-1 items-center gap-1 truncate">
+					<span class="truncate">{order.cityName || '-'}</span>
+					{#if lockHides(order, 'regionName')}
+						<!-- Held by someone else: the region is under the same blur it gets
+						     on the order screen. -->
+						<span aria-hidden="true">·</span>
+						<span class="pointer-events-none truncate blur-[4px] opacity-70 select-none" aria-hidden="true">{LOCK_FILLER.region}</span>
+					{:else if order.regionName}
+						<span aria-hidden="true" class="opacity-40">·</span>
+						<span class="truncate">{order.regionName}</span>
+					{/if}
+				</span>
+				<!-- The two facts that change what happens next keep a glyph: a parcel
+				     coming back, and an invoice still being made. -->
+				{#if order.returnOrder || order.replacement}
+					<span title="استبدال"><Repeat class="size-3.5 text-orange-600 dark:text-orange-400" /></span>
+				{:else if order.shipment?.carrierReturnAt}
+					<span title="راجع — الوسيط حوّله إلى إرجاع"><Undo2 class="size-3.5 text-orange-600 dark:text-orange-400" /></span>
+				{/if}
+				{#if order.erpInvoiceStatus === 'QUEUED' || order.erpInvoiceStatus === 'PROCESSING'}
+					<span title="الفاتورة قيد الإنشاء"><Loader2 class="size-3.5 animate-spin opacity-70" /></span>
+				{/if}
+				{#if showStatus}
+					{@const badge = statusBadgeProps(order.status)}
+					<span class="shrink-0 text-[11.5px]">{badge.label}</span>
+					<span aria-hidden="true" class="opacity-40">·</span>
+				{/if}
+				{#if waited}
+					<!-- How long it has sat in this queue; the order time is in the title.
+					     Bold past a day, no colour. -->
+					<span
+						class={cn('shrink-0 tabular-nums', waitedLong && 'text-foreground/80 font-semibold')}
+						title="مدة الانتظار في هذه المرحلة · {cardDate.relDay} {cardDate.time}">{waited}</span
 					>
-						<Phone class="size-5 text-sky-600 dark:text-sky-400" />
-						<span class="text-[9px] font-medium leading-none text-sky-700 dark:text-sky-400">اتصال ب{contactWho}</span>
-					</a>
 				{:else}
-					<a
-						href={whatsappHref(contact.num)}
-						target="_blank"
-						rel="noopener"
-						onclick={(e) => e.stopPropagation()}
-						aria-label="تواصل مع {contactWho} عبر واتساب"
-						class="inline-flex min-h-10 flex-col items-center justify-center gap-0.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-1 transition-colors hover:bg-emerald-500/20 active:bg-emerald-500/30"
-					>
-						<WhatsAppIcon class="size-5" />
-						<span class="text-[9px] font-medium leading-none text-emerald-700 dark:text-emerald-400">تواصل مع {contactWho}</span>
-					</a>
+					<span class="shrink-0 tabular-nums" title="وقت الطلب">{cardDate.relDay}</span>
 				{/if}
-			{/if}
-			{#if isPending || isLocalAssigned}
-				<div class="border-border {contact ? 'ms-2 border-s ps-2' : ''}">
-					<OrderQuickActions {order} onDone={(movedTo) => onQuickActionDone?.(movedTo)} onGoTo={onGoToTab} />
-				</div>
-			{/if}
+			</div>
 		</div>
-	</div>
 
-	{#if order.duplicateOf}
-		{#if order.duplicateOf.type === 'exact'}
-			<div class="mt-2 flex items-center gap-1.5 rounded-md border-2 border-rose-500/60 bg-rose-500/10 px-2 py-1.5 text-sm font-bold text-rose-700 dark:text-rose-300">
-				<AlertTriangle class="size-4 shrink-0" />
-				طلب مكرر — نفس المعلومات خلال 24 ساعة
+		<!-- The fan's trigger (ActionNode): resting on the approve button opens
+		     it, and every card without one gets a «⋯» in the same place, so the
+		     moves are always at the card's far end and never ripple out of a
+		     card the mouse is only passing over. -->
+		{#if !lockedOther && (isPending || isLocalAssigned)}
+			<div class="shrink-0" data-fan-trigger>
+				<OrderQuickActions
+					{order}
+					onDone={(movedTo, moved) => onQuickActionDone?.(movedTo, moved)}
+					onApproved={() => (approvedFlash = true)}
+				/>
 			</div>
 		{:else}
-			<div class="mt-2 flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300">
-				<AlertTriangle class="size-3.5 shrink-0" />
-				للزبون طلب آخر خلال اليومين الماضيين
-			</div>
+			<button
+				type="button"
+				data-fan-trigger
+				data-fan-toggle
+				aria-label="إجراءات الطلب"
+				class="glass text-foreground/70 grid size-9 shrink-0 place-items-center rounded-full"
+			>
+				<Ellipsis class="size-[18px]" />
+			</button>
 		{/if}
-	{/if}
+	</div>
 
-	{#if displayNotes(order.notes)}
-		<div
-			class="mt-2 flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-amber-800 dark:text-amber-300"
-		>
-			<FileText class="mt-0.5 size-4 shrink-0" />
-			<span class="text-[15px] font-bold leading-snug whitespace-pre-line">{displayNotes(order.notes)}</span>
-		</div>
-	{/if}
-
-	{#if opNote}
-		<div
-			class="mt-2 flex items-start gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-rose-700 dark:text-rose-300"
-		>
-			<StickyNote class="mt-0.5 size-4 shrink-0" />
-			<div class="min-w-0">
-				<p class="text-[10px] font-bold leading-none opacity-70">ملاحظة</p>
-				<!-- Two lines, at the same weight as the conversation under it. It
-				     was 15px bold with the author and timestamp baked into the text,
-				     which made a one-line remark the loudest thing on the card. -->
-				<span class="mt-1 line-clamp-2 block whitespace-pre-line text-[13px] font-semibold leading-snug">
-					{opNoteBody || opNote}
-				</span>
-			</div>
-		</div>
-	{/if}
-	{#if order.chat}
-		<!-- Order talk was invisible until somebody opened the thread, so a
-		     question asked on an order sat there while operators scanned past the
-		     card that had it.
-		     It used to give way entirely to a staff note, which hid the newer
-		     thing behind the older one — and on a dropship order the note is
-		     written by the reseller, so the card showed their sentence and none of
-		     what the team had since said about it. Both show now; with a note
-		     present this takes one line instead of two, because the note is a
-		     standing instruction and outranks a passing remark. -->
-		<div
-			class={cn(
-				'mt-2 flex items-start gap-1.5 rounded-md border px-2 py-1.5',
-				order.chat.mentionsMe
-					? 'border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-					: 'border-border/60 bg-muted/40 text-muted-foreground'
-			)}
-		>
-			{#if order.chat.mentionsMe}
-				<AtSign class="mt-0.5 size-4 shrink-0" />
-			{:else}
-				<MessageSquare class="mt-0.5 size-4 shrink-0" />
+	{#if attention.length}
+		{@const a = attention[0]}
+		<!-- One line for whatever needs a person, most urgent first; the rest are
+		     counted. The colour is on the glyph, the words are ordinary text. -->
+		<div class="mt-2 flex items-center gap-1.5 border-t border-black/[0.05] pt-2 ps-12 text-[12.5px] dark:border-white/[0.06] {a.cls}">
+			<a.icon class="size-3.5 shrink-0 {a.tone}" />
+			<span class="min-w-0 flex-1 truncate">{a.text.replace(/\s*\n\s*/g, ' ')}</span>
+			{#if a.key === 'chat' && order.chat?.unread}
+				<span class="bg-primary size-1.5 shrink-0 rounded-full" aria-label="غير مقروءة"></span>
 			{/if}
-			<div class="min-w-0">
-				<p class="flex items-center gap-1 text-[10px] font-bold leading-none opacity-70">
-					{#if order.chat.pinned}
-						<!-- Says why THIS line and not the newest one: without it a pinned
-						     message from last week reads as a thread nobody has touched. -->
-						<Pin class="size-3 shrink-0 fill-current" />
-					{/if}
-					{order.chat.author}
-					{#if order.chat.mentionsMe}<span>· ذكرك</span>{/if}
-					{#if order.chat.unread}
-						<!-- A dot rather than a word: the card is scanned, and "جديد"
-						     spelled out competes with the message itself. -->
-						<span class="size-1.5 rounded-full bg-current" aria-label="غير مقروءة"></span>
-					{/if}
-				</p>
+			{#if attention.length > 1}
 				<span
-					class={cn(
-						// whitespace-pre-line: a message is usually "@سيف" then the actual
-						// sentence on the next line, and collapsing that break ran the
-						// name into the words after it. The staff note above renders its
-						// own line breaks for the same reason.
-						'mt-1 block text-sm leading-snug whitespace-pre-line',
-						'line-clamp-2',
-						// The block is muted so the author line and the icon stay quiet,
-						// but the message itself was inheriting that same grey and reading
-						// as disabled text. It takes the ordinary foreground back — what
-						// is quiet here is the frame around it, not the words.
-						!order.chat.mentionsMe && 'text-foreground/90',
-						order.chat.unread || order.chat.pinned ? 'font-bold' : 'font-medium'
-					)}
+					class="text-muted-foreground shrink-0 text-[11px] font-medium tabular-nums"
+					title={attention.slice(1).map((x) => x.text).join('\n')}>+{attention.length - 1}</span
 				>
-					{order.chat.body}
-				</span>
-			</div>
-		</div>
-	{/if}
-
-
-	{#if thumbsShown.length}
-		<div class="mt-2 flex items-center gap-1.5">
-			{#each thumbsShown as src, idx (idx)}
-				<img
-					{src}
-					alt=""
-					loading="lazy"
-					class="border-border bg-muted size-11 shrink-0 rounded-md border object-cover"
-				/>
-			{/each}
-			{#if thumbsMore > 0}
-				<span
-					class="text-muted-foreground border-border bg-muted flex size-11 shrink-0 items-center justify-center rounded-md border text-xs font-semibold"
+			{/if}
+			{#if a.dismiss}
+				<!-- The invoice exists in the ERP and is wrong — blinks until someone
+				     acknowledges it. Dismissing is local and only silences the card. -->
+				<button
+					type="button"
+					aria-label="إخفاء التنبيه"
+					class="shrink-0 rounded-full p-0.5 opacity-60 hover:opacity-100"
+					onclick={(e) => {
+						e.stopPropagation(); // never open the order from the dismiss button
+						dismissErpAlert(order.id, order.erpInvoiceStatus);
+						erpAlertHidden = true;
+					}}
 				>
-					+{thumbsMore}
-				</span>
+					<X class="size-3" />
+				</button>
 			{/if}
 		</div>
 	{/if}
 </Card>
+</ActionNode>

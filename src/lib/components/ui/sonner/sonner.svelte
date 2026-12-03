@@ -10,9 +10,19 @@
 	let { ...restProps }: SonnerProps = $props();
 </script>
 
+<!-- Every toast can be closed (×, or a swipe), on every page. The bottom
+     offset adds --toast-clear, the height of whatever bar is pinned to the
+     bottom of the screen (see utils/toastClearance), so a bottom toast never
+     lands on the tab capsule or the order's action dock — and --alert-tray,
+     the height of the alert tray standing on that bar (AlertTray), so a
+     passing toast lands on top of the alerts rather than over them. -->
 <Sonner
 	theme={mode.current}
 	class="toaster group"
+	closeButton
+	closeButtonAriaLabel="إغلاق"
+	offset={{ bottom: 'calc(var(--toast-clear, 0px) + var(--alert-tray, 0px) + 12px)' }}
+	mobileOffset={{ bottom: 'calc(var(--toast-clear, 0px) + var(--alert-tray, 0px) + 12px)' }}
 	style="--normal-bg: var(--color-popover); --normal-text: var(--color-popover-foreground); --normal-border: var(--color-border);"
 	toastOptions={{
 		classes: {

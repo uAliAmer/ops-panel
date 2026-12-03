@@ -38,7 +38,12 @@
 		"vite": "^8.0.7"
 	},
 	"dependencies": {
+		"@types/qrcode": "^1.5.6",
+		"country-flag-icons": "^1.6.20",
+		"emoji-picker-element": "^1.29.1",
 		"jsqr": "^1.4.0",
+		"libphonenumber-js": "^1.13.14",
+		"qrcode": "^1.5.4",
 		"socket.io-client": "^4.8.3"
 	}
 }

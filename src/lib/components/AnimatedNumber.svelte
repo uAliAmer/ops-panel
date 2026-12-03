@@ -11,16 +11,12 @@
 	// throttle also reads as the intended thing: the figures cascade down the
 	// list the way the eye travels it.
 
-	/** Is this machine worth spending a per-digit blur filter on? */
-	const LOW_SPEC =
-		typeof navigator !== 'undefined' &&
-		((((navigator as { deviceMemory?: number }).deviceMemory ?? 8) <= 4) ||
-			((navigator.hardwareConcurrency ?? 8) <= 4));
+	import { lowSpecDevice } from '$lib/utils/device';
 
 	/** ms between two reels being let go. */
-	const SLOT_GAP = LOW_SPEC ? 110 : 70;
+	const SLOT_GAP = lowSpecDevice ? 110 : 70;
 	/** How many reels may be travelling at once. */
-	const MAX_CONCURRENT = LOW_SPEC ? 3 : 6;
+	const MAX_CONCURRENT = lowSpecDevice ? 3 : 6;
 
 	type Job = { key: symbol; run: () => void; cost: number };
 	let queue: Job[] = [];
@@ -134,7 +130,7 @@
 	/** The blur is the expensive half: one SVG filter per digit, rewritten every
 	 *  frame it travels. The roll itself is a composited transform and costs
 	 *  almost nothing, so a weak machine keeps the motion and loses the smear. */
-	const blur = !LOW_SPEC;
+	const blur = !lowSpecDevice;
 
 	const text = $derived(format(value));
 	/** One entry per character: a reel for a digit, a static glyph otherwise. */

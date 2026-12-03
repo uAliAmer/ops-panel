@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { uiSound } from '$lib/utils/uiSound.svelte';
+	import { flip } from 'svelte/animate';
 	import { Sheet, SheetContent } from '$lib/components/ui/sheet';
 	import { Button } from '$lib/components/ui/button';
 	import WhatsAppIcon from '$lib/components/WhatsAppIcon.svelte';
@@ -10,7 +12,8 @@
 		DialogTitle,
 		DialogFooter
 	} from '$lib/components/ui/dialog';
-	import { X, Package, Check, Receipt, Truck, MessageCircle, MessageCircleOff, AlertTriangle, HelpCircle, Hand, Bike, Ban, Plus, Phone, ChevronLeft, ArrowRight, Pencil, Trash2 } from '@lucide/svelte';
+	import { X, Package, Check, Receipt, Truck, MessageCircle, MessageCircleOff, AlertTriangle, HelpCircle, Hand, Bike, Ban, Phone, ChevronLeft, ArrowRight, Camera, Undo2, LayoutList, Layers } from '@lucide/svelte';
+	import TodoTower, { TOWER_MAX, type TowerItem } from './TodoTower.svelte';
 	import { Input } from '$lib/components/ui/input';
 	import { toast } from 'svelte-sonner';
 	import { api, type Order, type OrderItem, type LocalDriver } from '$lib/api';
@@ -18,9 +21,14 @@
 	import { cn } from '$lib/utils';
 	import { resolveImage } from '$lib/utils/image';
 	import { whatsappHref } from '$lib/utils/phone';
+	import { INVOICE_URL_HINT } from '$lib/utils/erpInvoiceUrl';
 	import { auth } from '$lib/stores/auth.svelte';
+	import { deliveryFees, driverFeeFor, loadDeliveryFees } from '$lib/stores/delivery.svelte';
 	import ImageViewer from './ImageViewer.svelte';
 	import StickerScanner from './StickerScanner.svelte';
+	import PackPhotoPicker from './PackPhotoPicker.svelte';
+	import DriverPicker from './DriverPicker.svelte';
+	import ResellerEditConfirm from './ResellerEditConfirm.svelte';
 
 	// ERP account the invoice will be created from (per-user assignment).
 	const erpAccount = $derived(auth.user?.erpAccount ?? '');
@@ -63,8 +71,10 @@
 		onPacked: () => void;
 		/** Toast "عرض" action — jump the list to the history tab where the order landed. */
 		onGoToHistory?: () => void;
+		/** The send failed and the order stayed packed — the host re-reads it. */
+		onFailed?: () => void;
 	};
-	let { order, open = $bindable(), confirmOnly = $bindable(false), onClose, onPacked, onGoToHistory }: Props = $props();
+	let { order, open = $bindable(), confirmOnly = $bindable(false), onClose, onPacked, onGoToHistory, onFailed }: Props = $props();
 
 	let items = $state<PackItem[]>([]);
 	let submitting = $state(false);
@@ -80,11 +90,20 @@
 	const opSendCarrier = $derived(deliveryMode === 'carrier');
 	const isLocal = $derived(deliveryMode === 'local');
 	const manualComplete = $derived(deliveryMode === 'manual');
+	// «فاتورة ERP فقط» closes an order as COMPLETED_MANUAL with its invoice
+	// already raised. Sending it on later (driver / Alwaseet) must not raise a
+	// second one — the server refuses to as well — and «بدون وسيط» again would
+	// change nothing, so it is not offered.
+	const LIVE_INVOICE = ['QUEUED', 'PROCESSING', 'SUCCESS', 'SETTLED', 'UNSETTLED', 'PARTIAL'];
+	const hasInvoice = $derived(
+		Boolean(order?.erpInvoiceUrl) || LIVE_INVOICE.includes(order?.erpInvoiceStatus ?? '')
+	);
+	const sendingOn = $derived(order?.status === 'COMPLETED_MANUAL');
 	// Own-driver delivery is a Baghdad-only option (our drivers are local to it).
 	const localAllowed = $derived((order?.cityName || '').includes('بغداد'));
-	// Own-driver directory + inline add.
+	// Own-driver directory (DriverPicker adds/edits in place).
 	let localDrivers = $state<LocalDriver[]>([]);
-	let selectedDriverId = $state('');
+	let selectedDriverId = $state<string | null>(null);
 	// The per-order WhatsApp is right when a parcel is added while the driver is
 	// out, and noise when three are handed over together — the day sheet carries
 	// those. On by default; the operator turns it off for a batch.
@@ -100,25 +119,45 @@
 	// a driver is chosen, which is when the switch starts to mean anything.
 	let notifyToggleEl = $state<HTMLElement | null>(null);
 	const notifyHintAnchor = $derived(isLocal && selectedDriverId ? notifyToggleEl : null);
-	let newDriverName = $state('');
-	let newDriverPhone = $state('');
-	let addingDriver = $state(false);
-	// Two real, editable numbers — no placeholder math.
-	//   collectVal = what the customer pays (order total, delivery included)
-	//   feeVal     = the driver's delivery fee (part of that total)
+	// Two independent numbers — neither moves the other.
+	//   collectVal = what the customer pays: the order total as created, which
+	//                already holds the delivery the new-order form charged
+	//   feeVal     = what the driver keeps out of it
 	// The driver hands us back the rest:  owed = collect − fee.
-	// Editing the fee shifts the customer total by the same delta (products kept);
-	// editing the customer total sets it directly. openConfirm() seeds both.
-	let feeVal = $state(5000);
+	// The fee used to shift the total by its change from the default driver fee,
+	// as if the total held that default. It holds whatever the order form
+	// charged instead, so a 168,000 order with 10,000 delivery (178,000) came out
+	// at 183,000 once the driver's fee was set to 10,000 too.
+	let feeVal = $state(deliveryFees.local);
 	let collectVal = $state(0);
 	const localOwed = $derived(Math.max(0, collectVal - feeVal));
-	// Raise/lower the fee → the customer total moves with it, products unchanged.
-	function onFeeInput(raw: string) {
-		const nf = Number(raw) || 0;
-		collectVal = Math.max(0, collectVal + (nf - feeVal));
-		feeVal = nf;
+	// Digits only (Arabic-Indic folded, separators dropped). The boxes are text,
+	// not type=number: a number box steps by 1 under the mouse wheel or an arrow
+	// key, which is how a total became 182,999.
+	function moneyInput(raw: string): number {
+		const d = String(raw)
+			.replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+			.replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0))
+			.replace(/[^0-9]/g, '');
+		return Number(d) || 0;
 	}
-	const localReady = $derived(!isLocal || selectedDriverId !== '');
+
+	// A wholesaler's dropship order: a new customer total here is an edit to
+	// their money, confirmed with them like any other (ResellerEditConfirm, and
+	// the server's resellerAck). Asked only when the total actually changed.
+	const isDropship = $derived(order?.storeName === 'Dropship');
+	let confirmReseller = $state(false);
+	const dropshipTotalChanged = $derived(
+		isDropship && isLocal && !!selectedDriverId && collectVal !== (Number(order?.price) || 0)
+	);
+	function requestPack() {
+		if (dropshipTotalChanged) {
+			confirmReseller = true;
+			return;
+		}
+		void confirmPack();
+	}
+	const localReady = $derived(!isLocal || !!selectedDriverId);
 	// A printerless operator sending to the carrier must bind a sticker first.
 	const stickerRequired = $derived(printerless && opSendCarrier);
 	// Set true to re-scan when the order already carries a sticker bound at creation.
@@ -127,7 +166,44 @@
 	// Alwaseet rejects a COD price that is not a multiple of 250 IQD — block the
 	// send here rather than failing at the carrier and stranding the order FAILED.
 	const priceInvalid = $derived(opSendCarrier && (Number(order?.price) || 0) % 250 !== 0);
+
+	// Pack photo — the reseller's proof of what shipped. Taken AFTER sending:
+	// sending prints the carrier label, the label goes on the parcel, and then
+	// the photo, so it shows the label too. After a successful send the wizard
+	// stays open on step 3 until the photo arrives. Closing it anyway leaves the
+	// order flagged «بدون صورة» in the list, to be attached from the order page.
+	const photoRequired = $derived(order?.suppressCustomerContact === true);
+	// Taken earlier, e.g. from the order page — then there is no step 3.
+	const hasPhoto = $derived(!!order?.packPhotoAt);
+
+	async function uploadPhoto(blob: Blob) {
+		if (!order) return;
+		await api.uploadPackPhoto(order.id, blob);
+	}
+
+	// The photo came from the phone link (the picker already said so).
+	function onPhotoRemote() {
+		finishPacked();
+	}
+
+	function onPhotoUploaded() {
+		toast.success('وصلت الصورة — تطلع للموزع');
+		finishPacked();
+	}
+
+
+	// The order has left: close everything and hand the list its refresh.
+	function finishPacked() {
+		if (step !== 3) return;
+		stickerId = '';
+		step = 1;
+		confirmOpen = false;
+		onClose();
+		onPacked();
+	}
 	let opErpInvoice = $state(true);
+	// Toggle off: the invoice was (or will be) raised by hand — its link, optional.
+	let manualInvoiceUrl = $state('');
 	let skipMode = $state(false); // true when sending WITHOUT a complete pack
 
 	// A dropship parcel must not leave in a GSTAR bag: its customer belongs to the
@@ -143,19 +219,16 @@
 	// once acknowledged. Without this an itemless dropship parcel — which is
 	// still a physical parcel needing a plain bag — skipped the rule entirely.
 	let bagGateThenConfirm = $state(false);
-	// Held shut for three seconds so the bags are actually looked at. A dialog
-	// that can be dismissed on reflex is one an operator taps through without
-	// reading, which is the whole failure this is meant to prevent.
-	const BAG_GATE_SECONDS = 5;
-	// Second step: the first tap only asks "متأكد؟". A single button, however long
-	// it is held shut, still ends in one reflex tap — this makes the operator
-	// answer for the bag rather than dismiss a dialog.
-	let bagGateConfirming = $state(false);
+	// Held shut for a moment so the bag pictures are actually looked at; a
+	// dialog dismissed on reflex is one nobody read.
+	const BAG_GATE_SECONDS = 3;
+	// Spoken to by name: «يا علي» is read, a generic warning is skimmed.
+	const opFirstName = $derived((auth.user?.name ?? '').trim().split(/\s+/)[0] || '');
+	const opCall = $derived(opFirstName ? `يا ${opFirstName}، ` : '');
 	let bagGateSecondsLeft = $state(0);
 	let bagGateTimer: ReturnType<typeof setInterval> | null = null;
 
 	function startBagGate() {
-		bagGateConfirming = false;
 		bagGateSecondsLeft = BAG_GATE_SECONDS;
 		if (bagGateTimer) clearInterval(bagGateTimer);
 		bagGateTimer = setInterval(() => {
@@ -173,15 +246,12 @@
 	}
 
 	// Don't leave an interval running if the panel is torn down mid-countdown.
-	$effect(() => () => stopBagGateTimer());
+	$effect(() => () => {
+		stopBagGateTimer();
+	});
 
 	// Two-step confirm wizard: 1 = pick how it leaves, 2 = details for that choice.
-	let step = $state<1 | 2>(1);
-	// Mini driver sheet, stacked over step 2 of the local flow. editDriverId set ⇒
-	// editing an existing driver; null ⇒ adding a new one.
-	let addDriverOpen = $state(false);
-	let editDriverId = $state<string | null>(null);
-	let deletingDriver = $state(false);
+	let step = $state<1 | 2 | 3>(1);
 
 	// Long-press state for the deliberately-annoying "skip packing" affordance.
 	let holdPct = $state(0);
@@ -239,18 +309,9 @@
 		}
 	});
 
-	function ackBagRule() {
-		// Belt and braces: the button is disabled, but never let the handler
-		// through early if something else reaches it.
-		if (bagGateSecondsLeft > 0) return;
-		haptic(12);
-		bagGateConfirming = true;
-	}
-
 	function confirmBagRule() {
-		if (bagGateSecondsLeft > 0 || !bagGateConfirming) return;
+		if (bagGateSecondsLeft > 0) return;
 		haptic([15, 30]);
-		bagGateConfirming = false;
 		bagGateAckedFor = order?.id ?? null;
 		bagGateOpen = false;
 		if (bagGateThenConfirm) {
@@ -263,7 +324,6 @@
 	function resetBagGate() {
 		bagGateAckedFor = null;
 		bagGateThenConfirm = false;
-		bagGateConfirming = false;
 		stopBagGateTimer();
 		bagGateSecondsLeft = 0;
 	}
@@ -282,19 +342,80 @@
 		if (totalPacked + 1 >= totalRequired) haptic([30, 60]);
 	}
 
+	// A piece counted by mistake comes back off, one at a time. A finished row
+	// then drops back up among the ones still to pack.
+	function untap(idx: number) {
+		const item = items[idx];
+		if (!item || item.packedQty <= 0) return;
+		items = items.map((it, i) => (i === idx ? { ...it, packedQty: it.packedQty - 1 } : it));
+		haptic(8);
+	}
+
+	// Rows still to pack stay on top in their own order — a half-packed row
+	// (1/3) included, it still needs hands. Finished rows sink below «جاهز».
+	const rowOrder = $derived(
+		items
+			.map((_, i) => i)
+			.sort(
+				(a, b) =>
+					Number(items[a].packedQty >= items[a].requiredQty) -
+					Number(items[b].packedQty >= items[b].requiredQty)
+			)
+	);
+	const firstDonePos = $derived(
+		rowOrder.findIndex((i) => items[i].packedQty >= items[i].requiredQty)
+	);
+
+	// The lines still to pack stand as a tower of bricks (TodoTower): a tick —
+	// or a tap anywhere on the brick — counts a piece, a finished line is pulled
+	// out and the rest drop, and the packed ones gather under «جاهز» below with
+	// their undo, which drops the brick back in. Up to TOWER_MAX lines; past that
+	// the tower would be taller than the screen and the list keeps the job.
+	// The list stays one tap away (the header switch, remembered per device) in
+	// case the bricks ever get in a packer's way.
+	const VIEW_KEY = 'packing_view';
+	let towerOff = $state(
+		typeof localStorage !== 'undefined' && localStorage.getItem(VIEW_KEY) === 'list'
+	);
+	function toggleView() {
+		towerOff = !towerOff;
+		haptic(8);
+		try {
+			localStorage.setItem(VIEW_KEY, towerOff ? 'list' : 'tower');
+		} catch {
+			/* storage blocked — the choice lasts until the panel closes */
+		}
+	}
+	const towerFits = $derived(items.length >= 2 && items.length <= TOWER_MAX);
+	const useTower = $derived(towerFits && !towerOff);
+	const towerItems = $derived<TowerItem[]>(
+		items.map((it, i) => ({
+			id: String(i),
+			label: it.name || it.sku || 'منتج',
+			meta: it.sku || undefined,
+			count: it.requiredQty > 1 ? `${it.packedQty} / ${it.requiredQty}` : undefined,
+			image: resolveImage(it.imageUrl) || null,
+			done: it.packedQty >= it.requiredQty,
+			started: it.packedQty > 0
+		}))
+	);
+	const doneIdx = $derived(rowOrder.filter((i) => items[i].packedQty >= items[i].requiredQty));
+
 	function openConfirm(skip: boolean) {
 		skipMode = skip;
 		step = 1;
 		deliveryMode = 'carrier';
-		opErpInvoice = true;
-		selectedDriverId = '';
-		newDriverName = '';
-		newDriverPhone = '';
-		addDriverOpen = false;
-		editDriverId = null;
-		// Seed the money: fee defaults to 5,000 and the customer total is the order
-		// total (which already includes that delivery).
-		feeVal = 5000;
+		opErpInvoice = !hasInvoice;
+		manualInvoiceUrl = '';
+		selectedDriverId = null;
+		// Seed the money: the fee starts at the delivery the order form charged,
+		// else the own-driver fee from Settings (أجور التوصيل); the customer total
+		// is the order total, which already includes that delivery.
+		feeVal = driverFeeFor(order);
+		const seeded = feeVal;
+		void loadDeliveryFees().then(() => {
+			if (feeVal === seeded) feeVal = driverFeeFor(order);
+		});
 		collectVal = Number(order?.price) || 0;
 		// Sticker was already scanned + validated at order creation → pre-fill it so
 		// the operator confirms in one tap instead of re-scanning.
@@ -310,11 +431,6 @@
 		void loadDrivers();
 	}
 
-	// Deterministic cartoon avatar per driver (DiceBear "critters"). Seeded by name
-	// so the same driver always gets the same face; id is the fallback seed.
-	const driverAvatar = (d: LocalDriver) =>
-		`https://api.dicebear.com/10.x/critters/svg?scale=1.22&translateX=0&tags=animation&animationVariant=fast:89,fastest:60,medium:56,none:65,slow:57,slowest:57&seed=${encodeURIComponent(d.name || d.id)}`;
-
 	// Step 1 → step 2. Picking a delivery mode advances immediately (auto-advance).
 	function pickDelivery(mode: 'carrier' | 'local' | 'manual') {
 		if (mode === 'local' && !localAllowed) return;
@@ -328,86 +444,13 @@
 			const res = await api.listLocalDrivers();
 			if (res.success) localDrivers = res.data ?? [];
 		} catch {
-			/* directory is optional; local mode can still add one inline */
-		}
-	}
-
-	// Open the mini sheet to add a fresh driver.
-	function openAddDriver() {
-		editDriverId = null;
-		newDriverName = '';
-		newDriverPhone = '';
-		addDriverOpen = true;
-	}
-
-	// Open the mini sheet to edit an existing driver.
-	function openEditDriver(d: LocalDriver) {
-		editDriverId = d.id;
-		newDriverName = d.name;
-		newDriverPhone = d.phone ?? '';
-		addDriverOpen = true;
-	}
-
-	// Save the mini sheet — creates a new driver or updates the one being edited.
-	async function saveDriver() {
-		const name = (newDriverName ?? '').trim();
-		if (!name) return;
-		const phone = (newDriverPhone ?? '').trim();
-		addingDriver = true;
-		try {
-			const res = editDriverId
-				? await api.updateLocalDriver(editDriverId, name, phone)
-				: await api.createLocalDriver(name, phone);
-			if (res.success && res.data) {
-				const d = res.data;
-				if (localDrivers.some((x) => x.id === d.id)) {
-					localDrivers = localDrivers.map((x) => (x.id === d.id ? { ...x, ...d } : x));
-				} else {
-					// New driver appended → newest ends up last in the list.
-					localDrivers = [...localDrivers, d];
-				}
-				selectedDriverId = d.id;
-				newDriverName = '';
-				newDriverPhone = '';
-				addDriverOpen = false;
-				editDriverId = null;
-				haptic(12);
-			} else {
-				toast.error(res.error ?? 'فشل حفظ المندوب');
-			}
-		} catch (err) {
-			toast.error((err as Error).message);
-		} finally {
-			addingDriver = false;
-		}
-	}
-
-	// Retire the driver being edited (soft delete on the backend).
-	async function removeDriver() {
-		if (!editDriverId) return;
-		deletingDriver = true;
-		try {
-			const res = await api.deleteLocalDriver(editDriverId);
-			if (res.success) {
-				const gone = editDriverId;
-				localDrivers = localDrivers.filter((x) => x.id !== gone);
-				if (selectedDriverId === gone) selectedDriverId = '';
-				addDriverOpen = false;
-				editDriverId = null;
-				haptic([10, 20]);
-			} else {
-				toast.error(res.error ?? 'فشل حذف المندوب');
-			}
-		} catch (err) {
-			toast.error((err as Error).message);
-		} finally {
-			deletingDriver = false;
+			/* directory is optional; the picker can still add one */
 		}
 	}
 
 	// Itemless orders: jump straight to the confirm dialog, no checklist sheet.
 	// A dropship one still has to clear the bag rule first — the wizard opens
-	// from ackBagRule() instead of here.
+	// from confirmBagRule() instead of here.
 	$effect(() => {
 		if (confirmOnly && order) {
 			confirmOnly = false;
@@ -449,24 +492,32 @@
 	}
 
 
-	async function confirmPack() {
+	async function confirmPack(resellerAck = false) {
 		if (!order) return;
+		confirmReseller = false;
 		submitting = true;
+		// Held open until the send answers: svelte-sonner closes a bare loading
+		// toast after 4s, and a send the backend is retrying through an Alwaseet
+		// outage takes 15–20s. Every follow-up below sets its own duration, since
+		// an update keeps the options it does not name.
 		const t = toast.loading(
-			manualComplete ? 'جاري الإنجاز اليدوي…' : isLocal ? 'جاري التسليم للمندوب المحلي…' : 'جاري التجهيز والإرسال…'
+			manualComplete ? 'جاري الإنجاز اليدوي…' : isLocal ? 'جاري التسليم للمندوب المحلي…' : 'جاري التجهيز والإرسال…',
+			{ duration: Number.POSITIVE_INFINITY }
 		);
 		try {
 			const res = await api.pack(order.id, {
 				sendToCarrier: opSendCarrier,
 				createErpInvoice: opErpInvoice,
+				...(!opErpInvoice && manualInvoiceUrl.trim() ? { erpInvoiceUrl: manualInvoiceUrl.trim() } : {}),
 				skipped: skipMode,
 				// Own-driver delivery — the backend infers no-carrier from this.
 				...(isLocal && selectedDriverId
 					? {
 							localDriverId: selectedDriverId,
-							localDeliveryFee: feeVal || 5000,
+							localDeliveryFee: feeVal || deliveryFees.local,
 							// Customer total the driver collects; backend owes-us = this − fee.
 							localTotalPrice: collectVal,
+							...(resellerAck ? { resellerAck: true } : {}),
 							notifyDriver
 						}
 					: {}),
@@ -477,6 +528,7 @@
 				...(opSendCarrier ? { notifyCustomer: notifyCustomerTracking } : {})
 			});
 			if (res.success) {
+				uiSound.cue('success');
 				const tracking = (res.data as { trackingNumber?: string } | undefined)?.trackingNumber;
 				// Remind the operator which physical sticker to stick on the parcel.
 				const boundSticker = stickerRequired && stickerId ? stickerId : '';
@@ -496,15 +548,30 @@
 					duration: boundSticker ? 8000 : undefined,
 					action: { label: 'عرض', onClick: () => onGoToHistory?.() }
 				});
-				stickerId = '';
-				confirmOpen = false;
-				onClose();
-				onPacked();
+				if (photoRequired && !hasPhoto && !manualComplete) {
+					// Label printing now — stay open for the photo (step 3). Not for
+					// «بدون وسيط»: that parcel is packed somewhere else, often at
+					// another branch, so there is nothing here to photograph; the
+					// card's «بدون صورة» badge leaves it for whoever has the box.
+					step = 3;
+				} else {
+					stickerId = '';
+					confirmOpen = false;
+					onClose();
+					onPacked();
+				}
 			} else {
-				toast.error(res.error ?? 'فشل التجهيز', { id: t });
+				// A carrier failure leaves the order packed, in the packing tab, and
+				// this panel open: «تأكيد وإرسال» again is the retry.
+				toast.error(res.error ?? 'فشل التجهيز', {
+					id: t,
+					duration: 10_000,
+					description: opSendCarrier ? 'بقي الطلب في التجهيز — أعد الإرسال حين يعود الوسيط' : undefined
+				});
+				onFailed?.();
 			}
 		} catch (err) {
-			toast.error((err as Error).message, { id: t });
+			toast.error((err as Error).message, { id: t, duration: 10_000 });
 		} finally {
 			submitting = false;
 		}
@@ -542,6 +609,17 @@
 				</div>
 			</div>
 			<div class="flex items-center">
+				{#if towerFits}
+					<Button
+						variant="ghost"
+						size="icon"
+						onclick={toggleView}
+						aria-label={towerOff ? 'عرض كبرج' : 'عرض كقائمة'}
+						title={towerOff ? 'عرض كبرج' : 'عرض كقائمة'}
+					>
+						{#if towerOff}<Layers class="size-5" />{:else}<LayoutList class="size-5" />{/if}
+					</Button>
+				{/if}
 				<Button variant="ghost" size="icon" onclick={() => (showHelp = true)} aria-label="شرح">
 					<HelpCircle class="size-5" />
 				</Button>
@@ -568,18 +646,14 @@
 					onclick={() => tap(0)}
 					onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tap(0); } }}
 				>
-					<!-- Photo (tap the image to zoom; never packs) -->
-					<button
-						type="button"
-						onclick={(e) => { e.stopPropagation(); if (imgSrc) openViewer(e, imgSrc); }}
-						aria-label="عرض الصورة"
-						class={cn(
-							'bg-muted relative flex min-h-0 flex-1 items-center justify-center overflow-hidden',
-							imgSrc ? 'cursor-zoom-in' : 'cursor-default'
-						)}
-					>
+					<!-- Photo: part of the tap-to-pack target. It used to open the
+					     image viewer and never pack — but the hero's photo is
+					     already as big as the sheet, so a viewer showed nothing
+					     new, and on a desk the photo is most of the card, so a
+					     click meant to pack opened a preview instead. -->
+					<div class="bg-muted relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
 						{#if imgSrc}
-							<img src={imgSrc} alt="" class="size-full object-contain" />
+							<img src={imgSrc} alt="" draggable="false" class="size-full object-contain" />
 						{:else}
 							<Package class="text-muted-foreground size-20" />
 						{/if}
@@ -588,7 +662,7 @@
 								<Check class="size-5" />
 							</div>
 						{/if}
-					</button>
+					</div>
 					<!-- Info + big counter -->
 					<div class="shrink-0 space-y-2 p-4">
 						<div>
@@ -606,66 +680,56 @@
 						{#if !isPacked}
 							<p class="text-muted-foreground text-xs">اضغط للتجهيز</p>
 						{/if}
+						{#if item.packedQty > 0}
+							<button
+								type="button"
+								class="text-muted-foreground hover:bg-muted mx-auto flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold active:scale-95"
+								onclick={(e) => { e.stopPropagation(); untap(0); }}
+							>
+								<Undo2 class="size-3.5" /> تراجع قطعة
+							</button>
+						{/if}
 					</div>
 				</div>
-			{:else}
-				{#each items as item, idx (idx)}
-					{@const isPacked = item.packedQty >= item.requiredQty}
-					{@const isPartial = item.packedQty > 0 && !isPacked}
-					{@const imgSrc = resolveImage(item.imageUrl)}
-					<!-- Tapping the row packs the item. Tap the thumbnail to open the image. -->
-					<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-					<div
-						class={cn(
-							'apple-press relative flex w-full items-center gap-3 overflow-hidden rounded-xl border-2 p-3 text-right transition-all duration-200',
-							isPacked && 'border-emerald-500 bg-emerald-500/10 shadow-xs',
-							isPartial && 'border-amber-500 bg-amber-500/10',
-							!isPacked && !isPartial && 'border-border',
-							!isPacked && 'cursor-pointer active:bg-accent/60'
-						)}
-						onclick={() => tap(idx)}
+			{:else if useTower}
+				<!-- The lines still to pack, as bricks; the packed ones below. -->
+				<div class="mx-auto w-full max-w-2xl space-y-2">
+					<TodoTower
+						items={towerItems}
+						onTick={(id) => tap(Number(id))}
+						onUndo={(id) => untap(Number(id))}
+						onImage={openViewer}
 					>
-						<!-- Per-row spring progress fill bar -->
-						<div
-							class="pointer-events-none absolute inset-y-0 start-0 bg-emerald-500/15 transition-all duration-300 ease-out"
-							style:width="{(item.packedQty / item.requiredQty) * 100}%"
-						></div>
-						<!-- Thumbnail: tap to view the image, never packs -->
-						<button
-							type="button"
-							onclick={(e) => { e.stopPropagation(); if (imgSrc) openViewer(e, imgSrc); }}
-							aria-label="عرض الصورة"
-							class={cn(
-								'bg-muted relative z-10 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-md',
-								imgSrc ? 'cursor-zoom-in' : 'cursor-default'
-							)}
-						>
-							{#if imgSrc}
-								<img src={imgSrc} alt="" class="size-full object-cover" />
-							{:else}
-								<Package class="text-muted-foreground size-6" />
-							{/if}
-						</button>
-						<div class="relative z-10 min-w-0 flex-1">
-							<div class="truncate text-sm font-medium">{item.name || item.sku || 'منتج'}</div>
-							<div class="text-muted-foreground truncate text-xs">{item.sku || '-'}</div>
+						{#snippet empty()}
+							<span class="flex items-center gap-1.5 text-sm font-bold text-emerald-600 dark:text-emerald-400">
+								<Check class="size-4" /> كل المنتجات بالكيس
+							</span>
+						{/snippet}
+					</TodoTower>
+					{#if doneIdx.length}
+						<div class="text-muted-foreground flex items-center gap-2 pt-1 pb-2 text-[11px] font-bold">
+							<span class="bg-emerald-500/40 h-px flex-1"></span>
+							<Check class="size-3 text-emerald-600" /> جاهز · {doneIdx.length}
+							<span class="bg-emerald-500/40 h-px flex-1"></span>
 						</div>
-						<!-- Counter -->
-						<div
-							class={cn(
-								'relative z-10 shrink-0 rounded-md px-3 py-2 font-mono text-sm tabular-nums transition-all duration-150',
-								isPacked ? 'bg-emerald-500 text-white animate-pop-in shadow-xs' : 'bg-muted'
-							)}
-						>
-							{item.packedQty} / {item.requiredQty}
+						{#each doneIdx as idx (idx)}
+							<div animate:flip={{ duration: 280 }}>
+								{@render packRow(idx)}
+							</div>
+						{/each}
+					{/if}
+				</div>
+			{:else}
+				{#each rowOrder as idx, pos (idx)}
+					<div animate:flip={{ duration: 280 }}>
+					{#if pos === firstDonePos && firstDonePos > 0}
+						<div class="text-muted-foreground flex items-center gap-2 pt-1 pb-2 text-[11px] font-bold">
+							<span class="bg-emerald-500/40 h-px flex-1"></span>
+							<Check class="size-3 text-emerald-600" /> جاهز · {items.length - firstDonePos}
+							<span class="bg-emerald-500/40 h-px flex-1"></span>
 						</div>
-						<!-- Round status check -->
-						<div class={cn(
-							'relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full border-2 transition-colors',
-							isPacked ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-muted-foreground/30'
-						)}>
-							{#if isPacked}<Check class="size-3.5" />{/if}
-						</div>
+					{/if}
+					{@render packRow(idx)}
 					</div>
 				{/each}
 			{/if}
@@ -712,6 +776,82 @@
 		</div>
 	</SheetContent>
 </Sheet>
+
+<!-- One line of the checklist as a row: the whole list when the tower is off
+     or the order is too long for it, and the packed lines under the tower. -->
+{#snippet packRow(idx: number)}
+	{@const item = items[idx]}
+	{@const isPacked = item.packedQty >= item.requiredQty}
+	{@const isPartial = item.packedQty > 0 && !isPacked}
+	{@const imgSrc = resolveImage(item.imageUrl)}
+	<!-- Tapping the row packs the item. Tap the thumbnail to open the image. -->
+	<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+	<div
+		class={cn(
+			'apple-press relative flex w-full items-center gap-3 overflow-hidden rounded-xl border-2 p-3 text-right transition-all duration-200',
+			isPacked && 'border-emerald-500 bg-emerald-500/10 shadow-xs',
+			isPartial && 'border-amber-500 bg-amber-500/10',
+			!isPacked && !isPartial && 'border-border',
+			!isPacked && 'cursor-pointer active:bg-accent/60'
+		)}
+		onclick={() => tap(idx)}
+	>
+		<!-- Per-row spring progress fill bar -->
+		<div
+			class="pointer-events-none absolute inset-y-0 start-0 bg-emerald-500/15 transition-all duration-300 ease-out"
+			style:width="{(item.packedQty / item.requiredQty) * 100}%"
+		></div>
+		<!-- Thumbnail: tap to view the image, never packs -->
+		<button
+			type="button"
+			onclick={(e) => { e.stopPropagation(); if (imgSrc) openViewer(e, imgSrc); }}
+			aria-label="عرض الصورة"
+			class={cn(
+				'bg-muted relative z-10 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-md',
+				imgSrc ? 'cursor-zoom-in' : 'cursor-default'
+			)}
+		>
+			{#if imgSrc}
+				<img src={imgSrc} alt="" class="size-full object-cover" />
+			{:else}
+				<Package class="text-muted-foreground size-6" />
+			{/if}
+		</button>
+		<div class="relative z-10 min-w-0 flex-1">
+			<div class="truncate text-sm font-medium">{item.name || item.sku || 'منتج'}</div>
+			<div class="text-muted-foreground truncate text-xs">{item.sku || '-'}</div>
+		</div>
+		<!-- Counter -->
+		<div
+			class={cn(
+				'relative z-10 shrink-0 rounded-md px-3 py-2 font-mono text-sm tabular-nums transition-all duration-150',
+				isPacked ? 'bg-emerald-500 text-white animate-pop-in shadow-xs' : 'bg-muted'
+			)}
+		>
+			{item.packedQty} / {item.requiredQty}
+		</div>
+		<!-- Round status check -->
+		<div class={cn(
+			'relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full border-2 transition-colors',
+			isPacked ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-muted-foreground/30'
+		)}>
+			{#if isPacked}<Check class="size-3.5" />{/if}
+		</div>
+		{#if item.packedQty > 0}
+			<!-- Undo one piece. Its own button so a tap on the row can
+			     never take a piece off by accident. -->
+			<button
+				type="button"
+				aria-label="تراجع قطعة"
+				title="تراجع قطعة"
+				class="text-muted-foreground hover:bg-muted relative z-10 -me-1 flex size-8 shrink-0 items-center justify-center rounded-full active:scale-90"
+				onclick={(e) => { e.stopPropagation(); untap(idx); }}
+			>
+				<Undo2 class="size-4" />
+			</button>
+		{/if}
+	</div>
+{/snippet}
 
 <!-- The two real GSTAR bags, drawn rather than photographed: an SVG stays sharp
      on a phone, carries no asset to ship, and reads in both themes. `clear` is
@@ -768,19 +908,21 @@
 	</svg>
 {/snippet}
 
-<!-- Not skippable, deliberately: no close button, escape and outside taps
-     ignored. The one way out is the acknowledgement. -->
+<!-- Not skippable: no close button, escape and outside taps ignored. The one
+     way out is the acknowledgement. -->
 <Dialog bind:open={bagGateOpen}>
 	<DialogContent
 		showCloseButton={false}
 		escapeKeydownBehavior="ignore"
 		interactOutsideBehavior="ignore"
-		class="max-w-[23rem] gap-3 border-amber-500/40 p-4 sm:max-w-xl sm:gap-4 sm:p-6"
+		class="max-w-[23rem] gap-4 border-2 border-rose-500/70 p-5 sm:max-w-lg sm:p-6"
 	>
-		<DialogHeader class="gap-1.5">
-			<DialogTitle class="flex items-center gap-2 text-base font-extrabold text-amber-700 sm:text-xl dark:text-amber-400">
-				<Ban class="size-5 shrink-0 sm:size-6" />
-				طلب دروبشيبنغ — كيس سادة فقط
+		<DialogHeader class="items-center gap-2">
+			<div class="flex size-12 items-center justify-center rounded-full bg-rose-600 text-white">
+				<Ban class="size-7" />
+			</div>
+			<DialogTitle class="text-center text-lg font-black text-rose-700 dark:text-rose-300">
+				طلب دروبشيب — كيس سادة فقط
 			</DialogTitle>
 		</DialogHeader>
 
@@ -804,52 +946,25 @@
 			{/each}
 		</div>
 
-		<p class="text-sm leading-relaxed font-semibold sm:text-base">
-			زبون هذا الطلب يخص الموزع{order?.resellerName ? ` ${order.resellerName}` : ''} ويجب ألّا يعرف من أين جاءت البضاعة.
-			استخدم كيساً سادة أو كارتوناً بلا أي علامة، ولا تضع أي ورقة أو فاتورة تحمل اسم المحل.
+		<p class="text-center text-sm leading-relaxed sm:text-base">
+			{opCall}زبون هذا الطلب يخص الموزع{order?.resellerName ? ` ${order.resellerName}` : ''} وما لازم يعرف منين جت البضاعة.
+			<span class="font-bold">كيس سادة أو كارتون بدون علامة، وبدون أي ورقة أو فاتورة باسم المحل.</span>
 		</p>
 
 		<DialogFooter class="flex-col gap-2 sm:flex-col">
-			{#if bagGateConfirming}
-				<p class="w-full text-center text-sm font-extrabold sm:text-base">
-					متأكد؟ الطلب سيخرج بكيس سادة أو كارتون بلا أي علامة.
-				</p>
-				<div class="flex w-full gap-2">
-					<Button
-						variant="outline"
-						class="h-11 flex-1 text-sm font-bold sm:h-12 sm:text-base"
-						onclick={() => { haptic(10); bagGateConfirming = false; }}
-					>
-						رجوع
-					</Button>
-					<Button
-						class="h-11 flex-1 text-sm font-bold sm:h-12 sm:text-base"
-						onclick={confirmBagRule}
-					>
-						<Check class="size-4" /> نعم، متأكد
-					</Button>
-				</div>
-			{:else}
-				<!-- Drains over the three seconds. The transition is 1s linear so it
-				     glides between ticks instead of stepping once a second. -->
-				<div class="bg-muted h-1 w-full overflow-hidden rounded-full">
-					<div
-						class="h-full rounded-full bg-amber-500"
-						style="width: {(bagGateSecondsLeft / BAG_GATE_SECONDS) * 100}%; transition: width 1s linear"
-					></div>
-				</div>
-				<Button
-					class="h-11 w-full text-sm font-bold sm:h-12 sm:text-base"
-					disabled={bagGateSecondsLeft > 0}
-					onclick={ackBagRule}
-				>
-					{#if bagGateSecondsLeft > 0}
-						<span class="tabular-nums">{bagGateSecondsLeft}</span> انظر إلى الصور…
-					{:else}
-						<Check class="size-4" /> فهمت — سأستخدم كيساً سادة
-					{/if}
-				</Button>
-			{/if}
+			<div class="bg-muted h-1 w-full overflow-hidden rounded-full">
+				<div
+					class="h-full rounded-full bg-rose-600"
+					style="width: {(bagGateSecondsLeft / BAG_GATE_SECONDS) * 100}%; transition: width 1s linear"
+				></div>
+			</div>
+			<Button
+				class="h-12 w-full bg-rose-600 text-base font-bold text-white hover:bg-rose-700"
+				disabled={bagGateSecondsLeft > 0}
+				onclick={confirmBagRule}
+			>
+				<Check class="size-4" /> تمام، راح أستخدم كيس سادة
+			</Button>
 		</DialogFooter>
 	</DialogContent>
 </Dialog>
@@ -857,7 +972,7 @@
 <!-- Fulfillment confirm: full-screen two-step wizard.
      Step 1 = how the order leaves (auto-advances on pick).
      Step 2 = details for that choice + ERP invoice + confirm. -->
-<Dialog bind:open={confirmOpen} onOpenChange={(v) => { if (!v) resetBagGate(); }}>
+<Dialog bind:open={confirmOpen} onOpenChange={(v) => { if (!v) { resetBagGate(); finishPacked(); } }}>
 	<DialogContent
 		showCloseButton={false}
 		class="inset-0 top-0 left-0 flex h-[100dvh] max-h-[100dvh] w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-0 p-0 ring-0 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:h-auto sm:max-h-[92vh] sm:min-h-[34rem] sm:w-full sm:max-w-2xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-3xl sm:border"
@@ -871,26 +986,61 @@
 					</Button>
 				{/if}
 				<div class="min-w-0">
-					<h2 class="truncate font-bold lg:text-lg">{skipMode ? 'إرسال بدون تجهيز كامل' : 'تأكيد التجهيز'}</h2>
+					<h2 class="truncate font-bold lg:text-lg">{step === 3 ? 'انرسل الطلب — باقي الصورة' : skipMode ? 'إرسال بدون تجهيز كامل' : 'تأكيد التجهيز'}</h2>
 					<p class="text-muted-foreground truncate text-xs lg:text-sm">
 						{order?.customerName || '-'} · {order?.cityName || '-'} · {(Number(order?.price) || 0).toLocaleString()} د.ع
 					</p>
 				</div>
 			</div>
-			<Button variant="ghost" size="icon" class="shrink-0" onclick={() => { stickerId = ''; confirmOpen = false; }} aria-label="إغلاق">
+			<Button variant="ghost" size="icon" class="shrink-0" onclick={() => { if (step === 3) return finishPacked(); stickerId = ''; confirmOpen = false; }} aria-label="إغلاق">
 				<X class="size-5" />
 			</Button>
 		</div>
 
 		<!-- Step dots -->
-		<div class="bg-card flex shrink-0 items-center justify-center gap-2 border-b py-2.5">
+		<div class:hidden={step === 3} class="bg-card flex shrink-0 items-center justify-center gap-2 border-b py-2.5">
 			<span class={cn('h-2 rounded-full transition-all duration-300', step === 1 ? 'bg-primary w-7' : 'bg-muted w-2')}></span>
 			<span class={cn('h-2 rounded-full transition-all duration-300', step === 2 ? 'bg-primary w-7' : 'bg-muted w-2')}></span>
 		</div>
 
 		<div class="flex-1 overflow-y-auto px-4 py-4 sm:py-5">
 			<div class="mx-auto w-full max-w-md sm:max-w-none">
-				{#if step === 1}
+				{#if step === 3}
+					<!-- STEP 3 — sent; the label is printing. Stick it on, then the photo. -->
+					<div class="flex flex-col items-center gap-4 py-4 text-center">
+						<div class="flex size-16 items-center justify-center rounded-full bg-amber-500 text-white">
+							<Camera class="size-8" />
+						</div>
+						<div>
+							<!-- What goes on the parcel depends on how it left: a printed
+							     carrier label, the preprinted sticker a printerless branch
+							     scanned before sending, or nothing for our own driver. -->
+							<p class="text-xl font-black lg:text-2xl">
+								{isLocal
+									? 'صوّر الطرد قبل ما تسلّمه للمندوب'
+									: stickerRequired
+										? `الصق الملصق${stickerId ? ` رقم ${stickerId}` : ''} وصوّر الطلب`
+										: 'الصق الوصل وصوّر الطلب'}
+							</p>
+							<p class="text-muted-foreground mt-1.5 text-sm leading-relaxed lg:text-base">
+								{isLocal
+									? 'ماكو وصل للمندوب المحلي — صوّر الطرد واضح.'
+									: stickerRequired
+										? 'الملصق اللي مسحته هسه — الصقه على الطرد، وصوّر الطرد والملصق واضح.'
+										: 'الوصل ينطبع هسه. الصقه على الطرد، وصوّر الطرد والوصل واضح.'}
+								الصورة توصل للموزع{order?.resellerName ? ` ${order.resellerName}` : ''} كإثبات.
+							</p>
+						</div>
+						<PackPhotoPicker
+							orderId={order?.id ?? ''}
+							onRemote={onPhotoRemote}
+							upload={uploadPhoto}
+							{hasPhoto}
+							onUploaded={onPhotoUploaded}
+							inlineQr
+						/>
+					</div>
+				{:else if step === 1}
 					<!-- STEP 1 — how does it leave -->
 					{#if skipMode}
 						<p class="mb-4 flex items-center justify-center gap-1.5 rounded-lg bg-rose-500/10 px-3 py-2 text-center text-sm font-semibold text-rose-600 lg:text-base dark:text-rose-400">
@@ -940,6 +1090,7 @@
 						{/if}
 
 						<!-- Manual (no carrier) -->
+						{#if !sendingOn}
 						<button
 							type="button"
 							onclick={() => pickDelivery('manual')}
@@ -957,6 +1108,7 @@
 							</div>
 							<ChevronLeft class="text-muted-foreground size-5 shrink-0 lg:size-6" />
 						</button>
+						{/if}
 					</div>
 				{:else}
 					<!-- STEP 2 — details for the chosen mode -->
@@ -1019,13 +1171,13 @@
 							     replaces the control rather than leaving a gap, because a
 							     missing toggle reads as a bug. -->
 							{#if order?.suppressCustomerContact}
-								<div class="flex w-full items-center gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-400/10 p-3 text-right">
-									<MessageCircleOff class="size-5 shrink-0 text-amber-600 dark:text-amber-400" />
+								<div class="border-elak/35 bg-elak-mint/20 dark:border-elak-mint/35 dark:bg-elak-mint/10 flex w-full items-center gap-2.5 rounded-2xl border p-3 text-right">
+									<MessageCircleOff class="text-elak dark:text-elak-mint size-5 shrink-0" />
 									<span class="min-w-0 flex-1">
-										<span class="block text-sm font-bold text-amber-700 dark:text-amber-300">
+										<span class="text-elak dark:text-elak-mint block text-sm font-bold">
 											لا يُشعَر الزبون
 										</span>
-										<span class="block text-[11px] text-amber-700/80 dark:text-amber-400/80">
+										<span class="text-elak/80 dark:text-elak-mint/80 block text-[11px]">
 											طلب دروبشيب — الزبون يخص الموزع، وهو من يتابع الطلب معه
 										</span>
 									</span>
@@ -1053,7 +1205,7 @@
 								)}>
 									<span class={cn(
 										'absolute top-0.5 size-5 rounded-full bg-white transition-all',
-										notifyCustomerTracking ? 'start-0.5' : 'start-[1.375rem]'
+										notifyCustomerTracking ? 'start-[1.375rem]' : 'start-0.5'
 									)}></span>
 								</span>
 							</button>
@@ -1069,7 +1221,7 @@
 								</div>
 							</div>
 						{:else if isLocal}
-							<!-- Own-driver delivery: pick a driver (add via the mini sheet). -->
+							<!-- Own-driver delivery: pick a driver (add / edit inside the picker). -->
 							<div class="space-y-2.5 rounded-2xl border bg-muted/30 p-3 lg:p-4">
 								<div class="flex items-center justify-between">
 									<p class="text-sm font-semibold lg:text-base">اختر المندوب المحلي</p>
@@ -1078,67 +1230,11 @@
 								<!-- Card grid is the only flexible region: it scrolls on its own so
 								     the fee / money / ERP / confirm below stay on-screen even on
 								     short, DPI-scaled displays. -->
-								<div class="grid max-h-52 grid-cols-3 gap-2 overflow-y-auto pe-0.5 sm:grid-cols-4 lg:max-h-72 lg:grid-cols-5 lg:gap-3">
-									{#each localDrivers as d (d.id)}
-										{@const active = selectedDriverId === d.id}
-										<div class="group relative">
-											<button
-												type="button"
-												onclick={() => (selectedDriverId = d.id)}
-												class={cn(
-													'flex w-full flex-col items-center gap-1.5 rounded-2xl border-2 p-2.5 text-center transition-all active:scale-[0.97] lg:p-3',
-													active ? 'border-primary bg-primary/10' : 'border-border bg-card hover:bg-muted'
-												)}
-											>
-												{#if active}
-													<div class="bg-primary absolute end-1.5 top-1.5 flex size-5 items-center justify-center rounded-full text-white shadow-sm lg:size-6">
-														<Check class="size-3 lg:size-3.5" />
-													</div>
-												{/if}
-												<img
-													src={driverAvatar(d)}
-													alt=""
-													loading="lazy"
-													class={cn(
-														'bg-muted size-12 rounded-full ring-2 lg:size-16',
-														active ? 'ring-primary' : 'ring-border'
-													)}
-												/>
-												<div class="w-full min-w-0">
-													<div class="truncate text-xs font-bold lg:text-sm">{d.name}</div>
-													{#if d.phone}
-														<div class="text-muted-foreground truncate text-[10px] tabular-nums lg:text-xs" dir="ltr">{d.phone}</div>
-													{/if}
-												</div>
-												{#if d.outstanding}
-													<span class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 tabular-nums lg:text-[10px] dark:text-amber-400">
-														بذمته {d.outstanding.toLocaleString()}
-													</span>
-												{/if}
-											</button>
-											<!-- Edit: always visible on touch, on hover for pointer devices. -->
-											<button
-												type="button"
-												onclick={() => openEditDriver(d)}
-												aria-label="تعديل المندوب"
-												class="bg-card text-muted-foreground hover:text-foreground absolute start-1.5 top-1.5 flex size-6 items-center justify-center rounded-full border shadow-sm transition-opacity lg:size-7 lg:opacity-0 lg:group-hover:opacity-100"
-											>
-												<Pencil class="size-3 lg:size-3.5" />
-											</button>
-										</div>
-									{/each}
-									<!-- Add-new card opens the mini sheet -->
-									<button
-										type="button"
-										onclick={openAddDriver}
-										class="border-primary/40 text-primary hover:bg-primary/10 flex flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed p-2.5 text-center transition-colors lg:p-3"
-									>
-										<div class="border-primary/40 flex size-12 items-center justify-center rounded-full border-2 border-dashed lg:size-16">
-											<Plus class="size-6 lg:size-7" />
-										</div>
-										<span class="text-xs font-bold lg:text-sm">مندوب جديد</span>
-									</button>
-								</div>
+								<DriverPicker
+									bind:drivers={localDrivers}
+									bind:selected={selectedDriverId}
+									class="max-h-52 sm:grid-cols-4 lg:max-h-72 lg:grid-cols-5 lg:gap-3"
+								/>
 
 								<!-- Money: two input tiles (customer total | delivery fee) with the
 								     driver-owes-us result below them. -->
@@ -1149,9 +1245,10 @@
 											<div class="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">يُحصّل من الزبون</div>
 											<div class="mt-1.5 flex items-center justify-center gap-1">
 												<Input
-													value={collectVal}
-													oninput={(e) => (collectVal = Number(e.currentTarget.value) || 0)}
-													type="number"
+													value={String(collectVal)}
+													oninput={(e) => (collectVal = moneyInput(e.currentTarget.value))}
+													type="text"
+													dir="ltr"
 													inputmode="numeric"
 													class="h-11 w-full border-emerald-500/40 bg-card text-center text-lg font-extrabold tabular-nums"
 												/>
@@ -1163,9 +1260,10 @@
 											<div class="flex items-center justify-center gap-1 text-[11px] font-bold"><Bike class="size-3.5" /> أجور التوصيل</div>
 											<div class="mt-1.5">
 												<Input
-													value={feeVal}
-													oninput={(e) => onFeeInput(e.currentTarget.value)}
-													type="number"
+													value={String(feeVal)}
+													oninput={(e) => (feeVal = moneyInput(e.currentTarget.value))}
+													type="text"
+													dir="ltr"
 													inputmode="numeric"
 													class="h-11 w-full text-center text-lg font-extrabold tabular-nums"
 												/>
@@ -1206,7 +1304,7 @@
 									)}>
 										<span class={cn(
 											'absolute top-0.5 size-5 rounded-full bg-white transition-all',
-											notifyDriver ? 'start-0.5' : 'start-[1.375rem]'
+											notifyDriver ? 'start-[1.375rem]' : 'start-0.5'
 										)}></span>
 									</span>
 								</button>
@@ -1218,6 +1316,19 @@
 						{/if}
 
 						<!-- ERP invoice — big toggle card, on by default -->
+						{#if hasInvoice}
+							<div class="flex w-full items-center gap-3 rounded-2xl border-2 border-emerald-500/40 bg-emerald-500/5 p-3 text-right lg:gap-4 lg:p-5">
+								<div class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 lg:size-14 dark:text-emerald-400">
+									<Receipt class="size-6 lg:size-7" />
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="font-bold lg:text-lg">فاتورة ERP</div>
+									<div class="text-muted-foreground text-xs lg:text-sm">
+										{order?.erpInvoiceStatus === 'MANUAL' ? 'فاتورة يدوية مرفقة' : 'موجودة مسبقاً'} — لن تُنشأ فاتورة ثانية
+									</div>
+								</div>
+							</div>
+						{:else}
 						<button
 							type="button"
 							onclick={() => (opErpInvoice = !opErpInvoice)}
@@ -1249,6 +1360,24 @@
 								)}></span>
 							</div>
 						</button>
+						{#if !opErpInvoice}
+							<!-- Invoice raised by hand in the ERP: its link, optional. -->
+							<div class="space-y-1.5">
+								<label for="manual-invoice-url" class="text-muted-foreground block text-xs font-semibold lg:text-sm">
+									رابط فاتورة ERP يدوية (اختياري)
+								</label>
+								<Input
+									id="manual-invoice-url"
+									type="text"
+									dir="ltr"
+									inputmode="url"
+									placeholder={INVOICE_URL_HINT}
+									bind:value={manualInvoiceUrl}
+									class="h-11 text-left text-sm"
+								/>
+							</div>
+						{/if}
+						{/if}
 					</div>
 				{/if}
 			</div>
@@ -1259,7 +1388,15 @@
 			class="bg-card shrink-0 border-t p-4 sm:rounded-b-3xl"
 			style="padding-bottom: max(1rem, env(safe-area-inset-bottom));"
 		>
-			{#if step === 2}
+			{#if step === 3}
+				<button
+					type="button"
+					class="text-muted-foreground mx-auto block text-xs underline"
+					onclick={finishPacked}
+				>
+					أصوّره بعدين من صفحة الطلب
+				</button>
+			{:else if step === 2}
 				<div class="mx-auto flex w-full max-w-xl gap-2">
 					<Button
 						variant="outline"
@@ -1275,7 +1412,7 @@
 							manualComplete ? 'bg-teal-600 hover:bg-teal-700' : 'bg-emerald-600 hover:bg-emerald-700'
 						)}
 						disabled={submitting || !stickerReady || priceInvalid || !localReady}
-						onclick={() => { haptic(15); void confirmPack(); }}
+						onclick={() => { haptic(15); requestPack(); }}
 					>
 						{submitting
 							? '…'
@@ -1292,50 +1429,6 @@
 				<p class="text-muted-foreground text-center text-xs">اختر طريقة الخروج للمتابعة</p>
 			{/if}
 		</div>
-	</DialogContent>
-</Dialog>
-
-<!-- Mini driver sheet (add / edit), stacked over step 2 of the local flow -->
-<Dialog bind:open={addDriverOpen}>
-	<DialogContent class="max-w-sm gap-4">
-		<DialogHeader>
-			<DialogTitle class="text-center text-lg font-bold">{editDriverId ? 'تعديل المندوب' : 'مندوب جديد'}</DialogTitle>
-		</DialogHeader>
-		<div class="space-y-3">
-			<div class="space-y-1">
-				<!-- svelte-ignore a11y_label_has_associated_control -->
-				<label class="text-muted-foreground text-xs font-semibold">الاسم</label>
-				<Input bind:value={newDriverName} placeholder="اسم المندوب" class="h-12 text-base" autofocus />
-			</div>
-			<div class="space-y-1">
-				<!-- svelte-ignore a11y_label_has_associated_control -->
-				<label class="text-muted-foreground text-xs font-semibold">الهاتف (اختياري)</label>
-				<Input bind:value={newDriverPhone} inputmode="numeric" placeholder="07XXXXXXXXX" class="h-12 text-base tabular-nums" dir="ltr" />
-				<p class="text-muted-foreground/70 text-[10px]">أي صيغة تُحوَّل تلقائياً — ‎+964‎ أو ‎00964‎ تصبح ‎07…‎</p>
-			</div>
-		</div>
-		<DialogFooter class="flex-col gap-2 sm:flex-col">
-			<div class="grid grid-cols-2 gap-2">
-				<Button variant="outline" class="h-12 font-bold" onclick={() => (addDriverOpen = false)} disabled={addingDriver || deletingDriver}>إلغاء</Button>
-				<Button
-					class="h-12 bg-emerald-600 font-bold text-white hover:bg-emerald-700"
-					disabled={addingDriver || deletingDriver || !(newDriverName ?? '').trim()}
-					onclick={() => void saveDriver()}
-				>
-					{addingDriver ? '…' : editDriverId ? 'حفظ' : 'حفظ واختيار'}
-				</Button>
-			</div>
-			{#if editDriverId}
-				<Button
-					variant="ghost"
-					class="h-11 w-full gap-2 font-bold text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
-					disabled={addingDriver || deletingDriver}
-					onclick={() => void removeDriver()}
-				>
-					<Trash2 class="size-4" /> {deletingDriver ? 'جاري الحذف…' : 'حذف المندوب'}
-				</Button>
-			{/if}
-		</DialogFooter>
 	</DialogContent>
 </Dialog>
 
@@ -1385,6 +1478,17 @@
 <HintPopover
 	key="driver-notify"
 	anchor={notifyHintAnchor}
-	place="top"
-	text="تقدر تطفئ «إشعار المندوب الآن» إذا راح ياخذ عدة طلبات معاً — وبعدها أرسل له «قائمة اليوم» من «جاهز للتسليم» برسالة واحدة تجمعها كلها."
+	text="عدة طلبات لنفس المندوب؟ أطفئ هذا وأرسل «قائمة اليوم» برسالة وحدة."
 />
+
+{#if isDropship && order}
+	<ResellerEditConfirm
+		bind:open={confirmReseller}
+		resellerName={order.resellerName || 'الموزع'}
+		resellerPhone={order.resellerPhone}
+		lines={[{ label: 'يحصّله المندوب', old: (Number(order.price) || 0).toLocaleString('en-US'), new: collectVal.toLocaleString('en-US') }]}
+		profitDelta={collectVal - (Number(order.price) || 0)}
+		saving={submitting}
+		onConfirm={() => void confirmPack(true)}
+	/>
+{/if}

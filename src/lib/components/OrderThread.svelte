@@ -16,8 +16,10 @@
 		submissionId: string;
 		/** Scroller height — a column can afford more than a stacked card. */
 		heightClass?: string;
+		/** Open the order's edit panel pointing at the invoice-link field. */
+		onPointInvoice?: () => void;
 	};
-	let { submissionId, heightClass = 'max-h-44' }: Props = $props();
+	let { submissionId, heightClass = 'max-h-44', onPointInvoice }: Props = $props();
 
 	let conversationId = $state<string | null>(null);
 
@@ -58,6 +60,8 @@
 	<ChatThread
 		{conversationId}
 		{heightClass}
+		orderId={submissionId}
+		{onPointInvoice}
 		placeholder="اكتب ملاحظة… @ لإشارة زميل"
 		emptyText="لا توجد رسائل بعد — اكتب ملاحظة عن هذا الطلب ليراها بقية الفريق."
 	/>

@@ -26,6 +26,13 @@ export const PORTAL_URL = import.meta.env.VITE_PORTAL_URL || 'https://portal.exa
 export const IMAGE_CDN = import.meta.env.VITE_IMAGE_CDN || 'https://cdn.example.com';
 
 /**
+ * The accounting ERP's origin (scheme + host, no trailing slash). Hand-raised
+ * invoices are linked by their page there, so the invoice-link checks and the
+ * chat's "that link belongs in the order" catch are built from it.
+ */
+export const ERP_ORIGIN = (import.meta.env.VITE_ERP_ORIGIN || 'https://erp.example.com').replace(/\/+$/, '');
+
+/**
  * The hostname the panel considers its own. `DomainNotice` uses it to tell an
  * operator still on an old address that the app has moved — so it must be the
  * bare host, with no scheme. Empty disables that notice entirely, which is what

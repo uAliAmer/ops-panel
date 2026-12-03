@@ -11,8 +11,8 @@
  *
  * Not once: once is missed. Ten appearances across ten different visits is
  * enough for it to land while still ending on its own — a hint that returns
- * forever stops being a hint and becomes noise. «لا تظهرها مجدداً» ends it
- * immediately for an operator who has already understood.
+ * forever stops being a hint and becomes noise. Answering it ends it at once
+ * (HintPopover's «فهمت»): the ten are for the appearances nobody answered.
  *
  * Counted in localStorage. Storage failures (private mode, cleared data) fall
  * back to showing it — better a repeat than a feature nobody finds.

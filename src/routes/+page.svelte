@@ -9,7 +9,8 @@
 	import { Tabs, TabsList, TabsTrigger, TabsContent } from '$lib/components/ui/tabs';
 	import { Input } from '$lib/components/ui/input';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Inbox, Loader2, ClipboardList, Box, AlertTriangle, X, MousePointerClick, RotateCcw, Store, Search, ScanLine } from '@lucide/svelte';
+	import { Inbox, Loader2, ClipboardList, Box, AlertTriangle, X, RotateCcw, Store, Search, RefreshCw, Users, Building2, UserRound, ScanLine } from '@lucide/svelte';
+	import { contextMenu } from '$lib/stores/contextMenu.svelte';
 	import { toast } from 'svelte-sonner';
 	import AppHeader from '$lib/components/AppHeader.svelte';
 	import ScanSearch from '$lib/components/ScanSearch.svelte';
@@ -18,6 +19,7 @@
 	import EmptyPending from '$lib/components/EmptyPending.svelte';
 	import IdleCreature from '$lib/components/IdleCreature.svelte';
 	import OrderDetail from '$lib/components/OrderDetail.svelte';
+	import WeekMap from '$lib/components/WeekMap.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { socketStore } from '$lib/stores/socket.svelte';
 	import { api, type Order } from '$lib/api';
@@ -25,8 +27,13 @@
 	import { RESELLER_STORES } from '$lib/utils/source';
 	import { orderBranchLabel } from '$lib/utils/carrierBranch';
 	import { playNewOrderSound, blinkTabTitle } from '$lib/utils/notifier';
+	import { toastClearance } from '$lib/utils/toastClearance';
 	import { useRefresh } from '$lib/utils/refresh.svelte';
 	import { haptic } from '$lib/utils/haptic';
+	import AssignFilter from '$lib/components/AssignFilter.svelte';
+	import { assignFilter, type AssignView } from '$lib/stores/assignFilter.svelte';
+	import { team } from '$lib/stores/team.svelte';
+	import { OPEN_ORDER_EVENT } from '$lib/utils/openOrder';
 
 	// 'returns' is not a lifecycle stage like the other three — it cuts across
 	// all of them. It earns a tab anyway because a return is stock and cash
@@ -249,7 +256,47 @@
 	let stopRefresh: (() => void) | null = null;
 	let pendingIdsSnapshot = new Set<string>();
 	let freshArrivedIds = $state<Set<string>>(new Set());
-	let searchBarEl: HTMLDivElement | undefined = $state();
+	// «جديد منذ آخر مرة»: pending orders that arrived since the operator last
+	// had this list in front of them. Unlike freshArrivedIds (a 3.5s pulse) this
+	// stays until they leave the app, and draws one line under the new block.
+	// Cleared when the page is hidden, so the next return marks only what came
+	// in while they were away.
+	// Kept in sessionStorage: opening an order and coming back re-creates this
+	// page, and the line should survive working through the new block.
+	const NEW_SINCE_KEY = 'ops_new_since_ids';
+	function readNewSince(): Set<string> {
+		if (!browser) return new Set();
+		try {
+			return new Set(JSON.parse(sessionStorage.getItem(NEW_SINCE_KEY) ?? '[]') as string[]);
+		} catch {
+			return new Set();
+		}
+	}
+	let newSinceIds = $state<Set<string>>(readNewSince());
+	$effect(() => {
+		try {
+			sessionStorage.setItem(NEW_SINCE_KEY, JSON.stringify([...newSinceIds]));
+		} catch {
+			/* storage off — the line just lasts this page */
+		}
+	});
+	$effect(() => {
+		const onVis = () => {
+			if (document.visibilityState === 'hidden') newSinceIds = new Set();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => document.removeEventListener('visibilitychange', onVis);
+	});
+	// The list is newest-first, so the new orders are the run at the top. Only
+	// that run counts: an old order bouncing back from FAILED is not "new".
+	const newSinceCount = $derived.by(() => {
+		let n = 0;
+		for (const o of orders.pending) {
+			if (!newSinceIds.has(o.submissionId)) break;
+			n++;
+		}
+		return n;
+	});
 
 	// Cross-session "seen" set: which pending orders the operator has already had
 	// loaded in their list. Persisted so the first load of a fresh session can
@@ -300,20 +347,40 @@
 	// When not searching, just use local tab data (no filtering needed)
 	const filteredOrders = $derived(isSearching ? searchResults : orders[activeTab]);
 
+	// Order assignment: «الكل · فرعي · لي» over the tabs that are loaded whole.
+	// The paged ones (سابقة, الموزعين) ask the server instead (assignFilter.param),
+	// and the arrival alerts keep reading `orders` — a new order is new whoever
+	// it went to.
+	const shown = $derived({
+		pending: orders.pending.filter((o) => assignFilter.shows(o)),
+		approved: orders.approved.filter((o) => assignFilter.shows(o)),
+		returns: orders.returns.filter((o) => assignFilter.shows(o))
+	});
+	/** The filter's counts, for the open tab when it is one of those. */
+	const assignCounts = $derived.by((): Record<AssignView, number> | null => {
+		if (activeTab !== 'pending' && activeTab !== 'approved' && activeTab !== 'returns') return null;
+		const list = orders[activeTab];
+		return {
+			all: list.length,
+			branch: list.filter((o) => assignFilter.shows(o, 'branch')).length,
+			mine: list.filter((o) => assignFilter.shows(o, 'mine')).length
+		};
+	});
+
 	// Items for the mobile floating glass tab capsule. Same tabs as the desktop
 	// strip; إرجاع only appears while returns exist (a permanently empty tab
 	// wastes a fifth of the bar and trains operators to ignore it).
 	const bottomTabs = $derived(
 		[
-			{ key: 'pending', label: 'بانتظار', icon: Inbox, count: orders.pending.length },
-			{ key: 'approved', label: 'للتجهيز', icon: Box, count: orders.approved.length },
+			{ key: 'pending', label: 'بانتظار', icon: Inbox, count: shown.pending.length },
+			{ key: 'approved', label: 'للتجهيز', icon: Box, count: shown.approved.length },
 			{ key: 'history', label: 'سابقة', icon: ClipboardList, count: 0 },
 			// Holds both reseller channels now, so it is no longer only دروبشيب.
 			// The tab key stays 'dropship' — it is persisted in sessionStorage and
 			// renaming it would drop every operator back to the first tab once.
 			{ key: 'dropship', label: 'الموزعين', icon: Store, count: dropshipOpen },
 			...(orders.returns.length > 0
-				? [{ key: 'returns', label: 'إرجاع', icon: RotateCcw, count: orders.returns.length }]
+				? [{ key: 'returns', label: 'إرجاع', icon: RotateCcw, count: shown.returns.length }]
 				: [])
 		] as { key: Tab; label: string; icon: typeof Inbox; count: number }[]
 	);
@@ -501,7 +568,8 @@
 				page,
 				limit: 20,
 				...(attentionOnly ? { carrierClass: 'ATTENTION' } : {}),
-				...channelParams()
+				...channelParams(),
+				...assignFilter.param
 			});
 			orders = { ...orders, history: res.data ?? [] };
 			historyPage = res.pagination?.page ?? 1;
@@ -554,10 +622,14 @@
 			if (pendingIdsSnapshot.size > 0 && newIds.length > 0) {
 				// Live alert: a new order landed while the session was open.
 				freshArrivedIds = new Set([...freshArrivedIds, ...newIds]);
+				newSinceIds = new Set([...newSinceIds, ...newIds]);
 				setTimeout(() => {
 					freshArrivedIds = new Set();
 				}, 3500);
-				playNewOrderSound();
+				// With the auto-assigner on and a turn at every branch, the loud
+				// sound is the holder's alone — it plays on `order_assigned`
+				// (layout). Everyone else gets the quiet arrival pulse and the line.
+				if (!team.turnCovers) playNewOrderSound();
 				blinkTabTitle(newIds.length);
 				toast.info(newIds.length > 1 ? `${newIds.length} طلبات جديدة` : 'طلب جديد وصل');
 			} else if (pendingIdsSnapshot.size === 0) {
@@ -565,8 +637,14 @@
 				// operator was away (not in the persisted seen set).
 				const seen = loadSeenIds();
 				const unseen = pendingIds.filter((id) => !seen.has(id));
+				// A first-ever visit has seen nothing; calling all of it new says nothing.
+				if (seen.size > 0 && unseen.length > 0) newSinceIds = new Set([...newSinceIds, ...unseen]);
 				if (unseen.length > 0) {
-					playNewOrderSound();
+					// Auto on: only orders waiting for ME are worth the loud sound.
+					const mine = orders.pending.some(
+						(o) => unseen.includes(o.submissionId) && o.assignment?.to?.id === auth.user?.id
+					);
+					if (!team.turnCovers || mine) playNewOrderSound();
 					blinkTabTitle(unseen.length);
 					toast.info(
 						unseen.length > 1 ? `${unseen.length} طلبات جديدة بانتظارك` : 'طلب جديد بانتظارك'
@@ -624,14 +702,16 @@
 					storeName: RESELLER_STORE_PARAM,
 					sortBy: 'updatedAt',
 					page,
-					limit: 20
+					limit: 20,
+					...assignFilter.param
 				}),
 				// limit:1 — the total is the answer, not the rows.
 				api
 					.listOrders({
 						storeName: RESELLER_STORE_PARAM,
 						status: RESELLER_OPEN_STATUSES,
-						limit: 1
+						limit: 1,
+						...assignFilter.param
 					})
 					.catch(() => null)
 			]);
@@ -779,6 +859,65 @@
 		void loadAll();
 	}
 
+	// «الكل · فرعي · لي» changed: the paged tabs ask the server again; the tabs
+	// loaded whole simply redraw (`shown`).
+	let lastAssignView = assignFilter.value;
+	$effect(() => {
+		const v = assignFilter.value;
+		if (v === lastAssignView) return;
+		lastAssignView = v;
+		historyPage = 1;
+		void loadHistory(1);
+		void loadDropship(1);
+	});
+
+	// A toast's «فتح» or a tapped push: on a desktop the order opens beside the
+	// list (the event is cancelled to say so); a phone goes to its own page.
+	// The morning digest's tap, and its link, open my orders.
+	async function openBySlug(slug: string) {
+		try {
+			const res = await api.getOrder(slug);
+			if (res.success && res.data) {
+				activeTab = tabForStatus(res.data.status);
+				selectedId = res.data.id;
+				setOrderUrl(orderSlug(res.data));
+				return;
+			}
+		} catch {
+			/* fall back to the slug */
+		}
+		selectedId = slug;
+		setOrderUrl(slug);
+	}
+	onMount(() => {
+		const onOpen = (e: Event) => {
+			const slug = (e as CustomEvent<{ slug: string }>).detail?.slug;
+			if (!slug || !isDesktop) return;
+			e.preventDefault();
+			void openBySlug(slug);
+		};
+		const showMine = () => {
+			assignFilter.set('mine');
+			activeTab = 'pending';
+		};
+		const onSw = (ev: MessageEvent) => {
+			if (ev.data?.type === 'assign:mine') showMine();
+		};
+		const params = new URLSearchParams(window.location.search);
+		if (params.get('assign') === 'mine') {
+			showMine();
+			params.delete('assign');
+			const qs = params.toString();
+			history.replaceState(history.state, '', `${location.pathname}${qs ? '?' + qs : ''}`);
+		}
+		window.addEventListener(OPEN_ORDER_EVENT, onOpen);
+		navigator.serviceWorker?.addEventListener('message', onSw);
+		return () => {
+			window.removeEventListener(OPEN_ORDER_EVENT, onOpen);
+			navigator.serviceWorker?.removeEventListener('message', onSw);
+		};
+	});
+
 	// Pulse the tab an order just moved to, so the operator's eye follows it.
 	let pulsingTab = $state<Tab | null>(null);
 	let pulseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -797,6 +936,73 @@
 	function goToTab(tab: Tab) {
 		activeTab = tab;
 		pulseTab(tab);
+	}
+
+	// The desktop field lives at the head of the list; the phone's is the
+	// header's circle (Search.svelte), which puts its own caret in when it opens.
+	let deskSearch = $state<HTMLInputElement | null>(null);
+	function openSearch() {
+		if (deskSearch && deskSearch.offsetParent !== null) {
+			deskSearch.focus();
+			deskSearch.select();
+			return;
+		}
+		searchOpen = true;
+	}
+
+	/**
+	 * What this page adds to the background right-click menu: the search, the
+	 * tabs with their counts, a refresh, and closing the order open beside the
+	 * list. Read at the moment of the click, so the counts are current.
+	 */
+	$effect(() =>
+		contextMenu.setPageItems(() => [
+			{ label: 'بحث', icon: Search, onSelect: openSearch },
+			{ label: 'تحديث القائمة', icon: RefreshCw, onSelect: () => loadAll() },
+			...(selectedId
+				? [{ label: 'إغلاق الطلب المفتوح', icon: X, onSelect: () => { selectedId = null; clearOrderUrl(); } }]
+				: []),
+			{ separator: true },
+			...bottomTabs.map((t) => ({
+				label: t.count ? `${t.label} (${t.count})` : t.label,
+				icon: t.icon,
+				checked: activeTab === t.key,
+				onSelect: () => goToTab(t.key)
+			})),
+			{ separator: true },
+			// «الكل · فرعي · لي» — order assignment's view.
+			...(
+				[
+					['all', 'كل الطلبات', Users],
+					['branch', `طلبات ${team.branchShort(assignFilter.myBranch) || 'فرعي'}`, Building2],
+					['mine', 'طلباتي', UserRound]
+				] as const
+			).map(([key, label, icon]) => ({
+				label,
+				icon,
+				checked: assignFilter.value === key,
+				onSelect: () => assignFilter.set(key)
+			}))
+		])
+	);
+
+	// Quick-approve from a card. The order has left «بانتظار» and the only thing
+	// it needs next is packing, so the list follows it to «للتجهيز» and opens it
+	// — the same handoff the detail screen makes, off one tap on the card,
+	// instead of leaving the operator to find where the card went.
+	function approvedFromCard(order: Order) {
+		orderMoved('approved');
+		// openOrder first: on mobile it stores the list scroll under the tab we
+		// are still on, and then navigates away — so the tab has to be written
+		// by hand rather than left to the effect that persists activeTab, which
+		// would be racing the navigation.
+		openOrder(order);
+		activeTab = 'approved';
+		try {
+			sessionStorage.setItem('opsActiveTab', 'approved');
+		} catch {
+			/* storage may be unavailable */
+		}
 	}
 
 	$effect(() => {
@@ -840,12 +1046,31 @@
 
 </script>
 
+<!-- The tab has orders, but «فرعي» or «لي» hides all of them: say so, and offer
+     the way back, rather than looking like an empty queue. -->
+{#snippet filteredEmpty()}
+	<div class="text-muted-foreground flex flex-col items-center justify-center gap-3 py-16 text-sm">
+		<p>{assignFilter.value === 'mine' ? 'لا طلبات لك هنا' : `لا طلبات لفرع ${team.branchShort(assignFilter.myBranch) || 'ك'} هنا`}</p>
+		<button type="button" class="glass rounded-full px-4 py-1.5 text-xs font-bold text-foreground" onclick={() => assignFilter.set('all')}>
+			عرض الكل
+		</button>
+	</div>
+{/snippet}
+
 <svelte:head>
 	<title>OPS</title>
 </svelte:head>
 
-<!-- Bottom toasts: top-center covered the tab bar and hid the card fly-out animation -->
-<Toaster richColors position="bottom-center" dir="rtl" />
+<!-- Bottom toasts, never top: top-center covered the desktop tab strip and hid
+     the card fly-out. They float above the phone's tab capsule and the order's
+     action dock (toastClearance), and at desktop width sit over the detail pane
+     (the left, in RTL) instead of the list, whose cards carry ✓ / ✗ buttons. -->
+<Toaster
+	richColors
+	position={isDesktop ? 'bottom-left' : 'bottom-center'}
+	swipeDirections={['bottom', 'left', 'right']}
+	dir="rtl"
+/>
 
 {#if !auth.isAuthenticated}
 	<!-- Local login disabled — the layout guard redirects to the Genelog SSO portal -->
@@ -863,15 +1088,10 @@
 			refreshing={loading || historyLoading}
 			onRefresh={loadAll}
 			onNew={() => { haptic(10); void goto(`${base}/new`); }}
-			onSearchToggle={() => {
-				searchOpen = !searchOpen;
-				if (searchOpen) {
-					// Wait one tick for the search bar to mount, then focus the native input inside it
-					setTimeout(() => searchBarEl?.querySelector('input')?.focus(), 0);
-				} else {
-					searchQuery = '';
-				}
-			}}
+			bind:searchOpen
+			bind:searchQuery
+			onSearchEnter={(q) => void jumpToMatch(q)}
+			onScan={() => (scanOpen = true)}
 		/>
 
 		<!-- Stalled parcels. Absent entirely on a normal day: a permanent "0
@@ -933,70 +1153,69 @@
 			</div>
 		{/if}
 
-		{#if searchOpen}
-			<!-- Mobile & Desktop Expanding Liquid Glass Search Capsule (No full-screen blur blocking results) -->
-			<div
-				transition:fly={{ y: -16, duration: 200 }}
-				class="fixed inset-x-3 top-[max(0.6rem,env(safe-area-inset-top))] z-50 flex items-center gap-2 rounded-full border border-white/80 bg-white/95 p-1.5 shadow-[0_12px_40px_rgba(0,0,0,0.22)] ring-1 ring-black/5 ring-inset backdrop-blur-2xl backdrop-saturate-200 dark:border-white/20 dark:bg-card/95 dark:shadow-[0_16px_48px_rgba(0,0,0,0.55)] dark:ring-white/15 lg:static lg:z-auto lg:rounded-none lg:border-0 lg:border-b lg:bg-card lg:p-3 lg:shadow-none lg:ring-0"
-				bind:this={searchBarEl}
-			>
-				<div class="relative flex flex-1 items-center">
-					<Search class="text-muted-foreground pointer-events-none absolute start-3 size-4 shrink-0" />
-					<input
-						type="text"
-						bind:value={searchQuery}
-						placeholder="بحث أو امسح ملصقاً: اسم، هاتف، مدينة، رقم…"
-						class="bg-muted/40 text-foreground placeholder:text-muted-foreground focus:bg-background/80 h-10 w-full rounded-full pe-16 ps-9 text-sm font-medium outline-hidden transition-all duration-150 ring-1 ring-transparent focus:ring-primary/40"
-						onkeydown={(e) => {
-							// A barcode gun types the digits and presses Enter.
-							if (e.key === 'Enter') {
-								e.preventDefault();
-								void jumpToMatch(searchQuery);
-							}
-						}}
-					/>
-					<button
-						type="button"
-						onclick={() => { haptic(10); scanOpen = true; }}
-						class="text-muted-foreground hover:text-foreground absolute end-9 rounded-full p-1 transition-colors"
-						aria-label="مسح ملصق"
-						title="امسح ملصق الطلب بالكاميرا"
-					>
-						<ScanLine class="size-4" />
-					</button>
-					{#if searchQuery}
-						<button
-							type="button"
-							onclick={() => { searchQuery = ''; searchResults = []; }}
-							class="text-muted-foreground hover:text-foreground absolute end-3 rounded-full p-1 transition-colors"
-							aria-label="مسح البحث"
-						>
-							<X class="size-4" />
-						</button>
-					{/if}
-				</div>
-				<button
-					type="button"
-					aria-label="إغلاق البحث"
-					class="apple-press text-muted-foreground hover:text-foreground inline-flex h-10 items-center justify-center rounded-full px-3 text-xs font-bold transition-colors active:bg-accent"
-					onclick={() => { searchOpen = false; searchQuery = ''; searchResults = []; }}
-				>
-					إلغاء
-				</button>
-			</div>
-		{/if}
-
 		<!-- Master–detail row: on lg+ the order list is a fixed-width column and the
 		     selected order opens in the pane on the side; on mobile this is a plain
 		     full-width block (no split, no internal scroll). -->
 		<div class="lg:flex lg:min-h-0 lg:flex-1 lg:overflow-hidden">
 		<!-- pb on mobile clears the floating bottom tab capsule so the last card is
 		     never trapped under the glass; removed at lg where the bar is a top strip. -->
-		<div bind:this={historyColumn} class="pb-28 lg:w-[452px] lg:shrink-0 lg:overflow-y-auto lg:border-e lg:pb-0 xl:w-[488px] {searchOpen ? 'pt-14 lg:pt-0' : ''}">
+		<div bind:this={historyColumn} class="pb-28 lg:w-[452px] lg:shrink-0 lg:overflow-y-auto lg:border-e lg:pb-0 xl:w-[488px]">
+
+		<!-- The desktop search, at the head of the list it filters: the eyes stay
+		     on the column while typing and reading results, instead of crossing
+		     the screen from the top bar's far corner. Pinned while the list
+		     scrolls; the tabs ride just under it. The phone keeps its circle. -->
+		<div class="sticky top-0 z-30 mx-3 hidden pt-3 lg:block">
+			<label
+				class="group flex h-11 items-center gap-2 rounded-2xl border border-black/[0.08] bg-white/95 px-3.5 shadow-[0_4px_20px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] transition-shadow focus-within:ring-2 focus-within:ring-primary/30 dark:border-white/[0.12] dark:bg-[#18181c]/90 dark:shadow-[0_8px_30px_rgba(0,0,0,0.4)]"
+			>
+				<Search class="text-muted-foreground size-4 shrink-0" />
+				<input
+					bind:this={deskSearch}
+					bind:value={searchQuery}
+					type="search"
+					data-desk-search
+					dir="rtl"
+					autocomplete="off"
+					spellcheck="false"
+					aria-label="بحث"
+					placeholder="ابحث: اسم، هاتف، مدينة، رقم، SKU، منتج…"
+					class="placeholder:text-muted-foreground/80 min-w-0 flex-1 bg-transparent text-sm font-semibold outline-none [&::-webkit-search-cancel-button]:hidden"
+					onkeydown={(e) => {
+						// Enter is also the barcode gun's: it types the digits and presses it.
+						if (e.key === 'Enter') void jumpToMatch(searchQuery);
+						if (e.key === 'Escape') searchQuery = '';
+					}}
+				/>
+				{#if searchQuery}
+					<button
+						type="button"
+						class="text-muted-foreground hover:text-foreground grid size-7 place-items-center rounded-full transition-colors"
+						aria-label="مسح البحث"
+						onpointerdown={(e) => e.preventDefault()}
+						onclick={() => {
+							searchQuery = '';
+							deskSearch?.focus();
+						}}
+					>
+						<X class="size-4" />
+					</button>
+				{/if}
+				<button
+					type="button"
+					class="text-muted-foreground hover:text-foreground grid size-7 place-items-center rounded-full transition-colors"
+					aria-label="مسح ملصق"
+					title="امسح ملصق الطلب بالكاميرا"
+					onclick={() => (scanOpen = true)}
+				>
+					<ScanLine class="size-4" />
+				</button>
+			</label>
+		</div>
 
 		{#if isSearching}
 			<!-- Server-side search results across all orders -->
-			<div class="bg-muted/50 border-b px-3 py-1.5 text-xs text-muted-foreground">
+			<div class="bg-muted/50 border-b px-3 py-1.5 text-xs text-muted-foreground lg:mx-3 lg:mt-2 lg:rounded-xl lg:border-0">
 				{#if searchLoading}
 					جاري البحث…
 				{:else}
@@ -1032,49 +1251,52 @@
 				<!-- Top tabs (desktop lg+). On mobile the tabs live in a floating
 				     glass capsule at the bottom (see BottomTabBar below), so this bar
 				     is hidden there. -->
-				<div class="sticky top-2 z-20 mx-3 my-2 hidden lg:block">
+				<div class="sticky top-[64px] z-20 mx-3 my-2 hidden lg:block">
 				<TabsList
 						bind:ref={stripEl}
-						class="relative w-full {orders.returns.length > 0
-							? 'grid-cols-5'
-							: 'grid-cols-4'} grid !h-12 gap-1 rounded-2xl border border-black/[0.08] !bg-white/80 !p-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset backdrop-blur-3xl backdrop-saturate-200 dark:border-white/[0.12] dark:!bg-[#18181c]/85 dark:shadow-[0_8px_30px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.08]"
+						class="relative flex w-full !h-12 gap-1 rounded-2xl border border-black/[0.08] !bg-white/95 !p-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset dark:backdrop-blur-3xl dark:backdrop-saturate-200 dark:border-white/[0.12] dark:!bg-[#18181c]/85 dark:shadow-[0_8px_30px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.08]"
 					>
 						<!-- Absolutely positioned, so it takes no grid cell. -->
 						<span class="t-tabs-pill t-tabs-pill--strip" bind:this={stripPillEl} aria-hidden="true"></span>
+						<!-- Content-sized tabs, not equal grid columns: with إرجاع showing, five
+						     equal cells were ~85px and «دروبشيب» with its count needed ~110, so
+						     it spilled past its pill onto the next tab. Five tabs also drop the
+						     icons; the words and the counts are what is read. -->
+						{@const stripIcon = orders.returns.length > 0 ? 'hidden' : 'size-4'}
 						{@const triggerClass =
-							'apple-press relative z-10 gap-1.5 !rounded-xl !border-0 !bg-transparent text-sm font-bold text-muted-foreground transition-colors duration-200 !flex !h-full items-center justify-center hover:text-foreground data-active:!bg-transparent data-active:!shadow-none data-active:text-foreground dark:data-active:text-white'}
+							'apple-press relative z-10 min-w-0 flex-auto px-2.5 gap-1.5 !rounded-xl !border-0 !bg-transparent text-sm font-bold text-muted-foreground transition-colors duration-200 !flex !h-full items-center justify-center hover:text-foreground data-active:!bg-transparent data-active:!shadow-none data-active:text-foreground dark:data-active:text-white'}
 						<TabsTrigger value="pending" bind:ref={stripTabEls.pending} class={triggerClass}>
 							بانتظار
-							{#if orders.pending.length > 0}
+							{#if shown.pending.length > 0}
 								<Badge
 									variant="default"
 									class="h-5 min-w-5 justify-center px-1.5 text-xs font-black tabular-nums"
 								>
-									{orders.pending.length}
+									{shown.pending.length}
 								</Badge>
 							{/if}
 						</TabsTrigger>
 						<TabsTrigger value="approved" bind:ref={stripTabEls.approved} class={triggerClass}>
 							<span class={pulsingTab === 'approved' ? 'tab-pulse inline-flex items-center gap-1.5' : 'inline-flex items-center gap-1.5'}>
-								<Box class="size-4" /> للتجهيز
-								{#if orders.approved.length > 0}
+								<Box class={stripIcon} /> للتجهيز
+								{#if shown.approved.length > 0}
 									<Badge
 										variant="secondary"
 										class="h-5 min-w-5 justify-center px-1.5 text-xs font-bold tabular-nums"
 									>
-										{orders.approved.length}
+										{shown.approved.length}
 									</Badge>
 								{/if}
 							</span>
 						</TabsTrigger>
 						<TabsTrigger value="history" bind:ref={stripTabEls.history} class={triggerClass}>
 							<span class={pulsingTab === 'history' ? 'tab-pulse inline-flex items-center gap-1.5' : 'inline-flex items-center gap-1.5'}>
-								<ClipboardList class="size-4" /> سابقة
+								<ClipboardList class={stripIcon} /> سابقة
 							</span>
 						</TabsTrigger>
 						<TabsTrigger value="dropship" bind:ref={stripTabEls.dropship} class={triggerClass}>
 							<span class="inline-flex items-center gap-1.5">
-								<Store class="size-4" /> دروبشيب
+								<Store class={stripIcon} /> دروبشيب
 								{#if dropshipOpen > 0}
 									<Badge
 										variant="secondary"
@@ -1088,30 +1310,42 @@
 						{#if orders.returns.length > 0}
 							<TabsTrigger value="returns" bind:ref={stripTabEls.returns} class={triggerClass}>
 								<span class="inline-flex items-center gap-1.5">
-									<RotateCcw class="size-4" /> إرجاع
+									<RotateCcw class={stripIcon} /> إرجاع
 									<Badge
 										variant="secondary"
 										class="h-5 min-w-5 justify-center px-1.5 text-xs font-bold tabular-nums"
 									>
-										{orders.returns.length}
+										{shown.returns.length}
 									</Badge>
 								</span>
 							</TabsTrigger>
 						{/if}
 					</TabsList>
+					<!-- «الكل · فرعي · لي» (order assignment): under the strip, at its
+					     start, riding the same sticky bar so it never scrolls away. -->
+					<div class="mt-2 flex">
+						<AssignFilter counts={assignCounts} />
+					</div>
+				</div>
+				<!-- Phones: the tabs live in the bottom capsule, so the filter is one
+				     slim row at the top of the list. -->
+				<div class="flex px-3 pt-2 lg:hidden">
+					<AssignFilter counts={assignCounts} />
 				</div>
 
 				<!-- بانتظار: PENDING_REVIEW + FAILED -->
 				<TabsContent value="pending" class="m-0">
-					{#key activeTab}
-					<div class="space-y-2 p-3" in:fade={{ duration: 150, delay: 50 }}>
+					{#if activeTab === 'pending'}
+					<div class="space-y-2 p-3">
 						{#if loading && orders.pending.length === 0}
 							<OrderSkeleton />
 						{:else if orders.pending.length === 0}
 							<EmptyPending />
+						{:else if shown.pending.length === 0}
+							{@render filteredEmpty()}
 						{:else}
 							<div class="t-skel-reveal space-y-2">
-							{#each orders.pending as order (order.id)}
+							{#each shown.pending as order (order.id)}
 								<!-- Card slides toward the next tab (left in RTL) when the order moves on -->
 								<div animate:flip={{ duration: 250 }} out:fly={{ x: -80, duration: 300 }}>
 									<OrderCard
@@ -1119,9 +1353,23 @@
 										fresh={freshArrivedIds.has(order.submissionId || order.id)}
 										selected={selectedId === order.id}
 										onclick={() => openOrder(order)}
-										onQuickActionDone={(movedTo) => (movedTo ? orderMoved(movedTo) : refreshFromUpdate())}
+										onQuickActionDone={(movedTo, moved) =>
+											movedTo === 'approved' && moved
+												? approvedFromCard(moved)
+												: movedTo
+													? orderMoved(movedTo)
+													: refreshFromUpdate()}
 										onGoToTab={goToTab}
 									/>
+									{#if newSinceCount > 0 && order.submissionId === orders.pending[newSinceCount - 1]?.submissionId}
+										<div class="flex items-center gap-2 pt-2.5 pb-0.5" transition:fade={{ duration: 200 }}>
+											<span class="bg-primary/40 h-px flex-1"></span>
+											<span class="text-primary bg-primary/10 rounded-full px-2 py-0.5 text-[11px] font-bold">
+												▲ جديد منذ آخر مرة · {newSinceCount}
+											</span>
+											<span class="bg-primary/40 h-px flex-1"></span>
+										</div>
+									{/if}
 								</div>
 							{/each}
 							</div>
@@ -1132,13 +1380,13 @@
 							{/if}
 						{/if}
 					</div>
-					{/key}
+					{/if}
 				</TabsContent>
 
 				<!-- للتجهيز: APPROVED + PACKED (greenlit, not yet sent) -->
 				<TabsContent value="approved" class="m-0">
-					{#key activeTab}
-					<div class="space-y-2 p-3" in:fade={{ duration: 150, delay: 50 }}>
+					{#if activeTab === 'approved'}
+					<div class="space-y-2 p-3">
 						{#if loading && orders.approved.length === 0}
 							<OrderSkeleton />
 						{:else if orders.approved.length === 0}
@@ -1146,9 +1394,11 @@
 								<IdleCreature creature="monkey" />
 								<p class="text-sm">لا توجد طلبات للتجهيز</p>
 							</div>
+						{:else if shown.approved.length === 0}
+							{@render filteredEmpty()}
 						{:else}
 							<div class="t-skel-reveal space-y-2">
-							{#each orders.approved as order (order.id)}
+							{#each shown.approved as order (order.id)}
 								<div animate:flip={{ duration: 250 }} out:fly={{ x: -80, duration: 300 }}>
 									<OrderCard
 										{order}
@@ -1168,13 +1418,13 @@
 							{/if}
 						{/if}
 					</div>
-					{/key}
+					{/if}
 				</TabsContent>
 
 				<!-- سابق: SUCCESS + REJECTED + CANCELLED, paginated 20/page -->
 				<TabsContent value="history" class="m-0">
-					{#key activeTab}
-					<div class="space-y-2 p-3" in:fade={{ duration: 150, delay: 50 }}>
+					{#if activeTab === 'history'}
+					<div class="space-y-2 p-3">
 						{#if historyLoading && orders.history.length === 0}
 							<OrderSkeleton />
 						{:else if orders.history.length === 0}
@@ -1201,7 +1451,7 @@
 							{/if}
 						{/if}
 					</div>
-					{/key}
+					{/if}
 
 					{#if historyTotalPages > 1}
 						<div class="border-t px-4 py-3 flex items-center justify-between gap-2">
@@ -1232,16 +1482,18 @@
 				     Sorted by last action, because what an operator wants here is
 				     "which return moved" — not when it was first raised. -->
 				<TabsContent value="returns" class="m-0">
-					{#key activeTab}
-					<div class="space-y-2 p-3" in:fade={{ duration: 150, delay: 50 }}>
+					{#if activeTab === 'returns'}
+					<div class="space-y-2 p-3">
 						{#if orders.returns.length === 0}
 							<div class="text-muted-foreground flex flex-col items-center justify-center gap-2 py-16">
 								<IdleCreature />
 								<p class="text-sm">لا توجد طلبات إرجاع</p>
 							</div>
+						{:else if shown.returns.length === 0}
+							{@render filteredEmpty()}
 						{:else}
 							<div class="t-skel-reveal space-y-2">
-							{#each orders.returns as order (order.id)}
+							{#each shown.returns as order (order.id)}
 								<OrderCard
 									{order}
 									showStatus
@@ -1253,13 +1505,13 @@
 							</div>
 						{/if}
 					</div>
-					{/key}
+					{/if}
 				</TabsContent>
 
 				<!-- دروبشيب: every dropship order, all statuses -->
 				<TabsContent value="dropship" class="m-0">
-					{#key activeTab}
-					<div bind:this={dropshipColumn} class="space-y-2 p-3" in:fade={{ duration: 150, delay: 50 }}>
+					{#if activeTab === 'dropship'}
+					<div bind:this={dropshipColumn} class="space-y-2 p-3">
 						{#if dropshipLoading && orders.dropship.length === 0}
 							<OrderSkeleton />
 						{:else if orders.dropship.length === 0}
@@ -1281,7 +1533,7 @@
 							</div>
 						{/if}
 					</div>
-					{/key}
+					{/if}
 
 					{#if dropshipTotalPages > 1}
 						<div class="border-t px-4 py-3 flex items-center justify-between gap-2">
@@ -1326,9 +1578,10 @@
 						/>
 					{/key}
 				{:else}
-					<div class="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-3 p-8">
-						<MousePointerClick class="size-10 opacity-30" />
-						<p class="text-sm">اختر طلباً لعرض تفاصيله</p>
+					<!-- No order open: this week on the map (WeekMap). A row there opens
+					     its order here, the same as a card in the list. -->
+					<div class="flex flex-1 overflow-y-auto">
+						<WeekMap params={channelParams()} onOpen={openOrder} />
 					</div>
 				{/if}
 			</div>
@@ -1339,12 +1592,13 @@
 		     edges, translucent, content rolls under it — so the list carries
 		     bottom padding above. Hidden at lg, where the tabs are a top strip. -->
 		<nav
+			use:toastClearance
 			class="pointer-events-none fixed inset-x-0 bottom-3 z-40 flex justify-center px-3 pb-[max(0.25rem,env(safe-area-inset-bottom))] lg:hidden"
 			aria-label="التنقل بين القوائم"
 		>
 			<div
 				bind:this={capsuleEl}
-				class="pointer-events-auto relative flex w-full max-w-sm items-center justify-around gap-1 rounded-full border border-black/[0.08] bg-white/85 p-2.5 shadow-[0_12px_44px_-6px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset backdrop-blur-3xl backdrop-saturate-200 dark:border-white/[0.14] dark:bg-[#18181c]/88 dark:shadow-[0_16px_50px_-8px_rgba(0,0,0,0.6),0_6px_20px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.10] transition-all duration-200"
+				class="pointer-events-auto relative flex w-full max-w-sm items-center justify-around gap-1 rounded-full border border-black/[0.08] bg-white/95 p-2.5 shadow-[0_12px_44px_-6px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06),inset_0_1px_0_0_rgba(255,255,255,0.95)] ring-1 ring-white/80 ring-inset dark:backdrop-blur-3xl dark:backdrop-saturate-200 dark:border-white/[0.14] dark:bg-[#18181c]/88 dark:shadow-[0_16px_50px_-8px_rgba(0,0,0,0.6),0_6px_20px_rgba(0,0,0,0.4),inset_0_1px_0_0_rgba(255,255,255,0.12)] dark:ring-white/[0.10] transition-all duration-200"
 			>
 				<span class="t-tabs-pill" bind:this={pillEl} aria-hidden="true"></span>
 				{#each bottomTabs as t (t.key)}

@@ -164,6 +164,9 @@ export function formatDiscountLabel(
 	const saved = Number(amount) || 0;
 	const amountStr = saved > 0 ? ` (وفّر ${saved.toLocaleString('en-US')} د.ع)` : '';
 	if (code.startsWith('OFFER:')) return `عرض تلقائي${amountStr}`;
+	// Given on the ops new-order form: «OPS», or «OPS:20%» when typed as a percentage.
+	if (code === 'OPS') return `خصم${amountStr}`;
+	if (code.startsWith('OPS:')) return `خصم ${code.slice(4)}${amountStr}`;
 	if (code.includes(';LOYALTY:') || code.startsWith('LOYALTY:')) {
 		const pts = code.match(/LOYALTY:(\d+)pts/)?.[1];
 		return `نقاط الولاء${pts ? ' (' + pts + ' نقطة)' : ''}${amountStr}`;
@@ -257,8 +260,10 @@ export function stripEmoji(text: string | undefined | null): string {
  */
 const CHANGE_LABELS: Record<string, string> = {
 	price: 'السعر',
+	discountAmount: 'خصم الفاتورة',
 	packageSize: 'الحجم',
 	returnOrder: 'استبدال',
+	orderType: 'نوع الطلب',
 	weight: 'الوزن',
 	operatorNote: 'ملاحظة الموظفين',
 	itemsNumber: 'عدد القطع',
@@ -273,12 +278,16 @@ const CHANGE_LABELS: Record<string, string> = {
 	items: 'المنتجات'
 };
 // ID fields are covered by their name counterparts — skip to avoid noise.
-const CHANGE_SKIP = new Set(['cityId', 'regionId']);
+// assignBefore / assignText ride on an order assignment's history row for the
+// server's «تراجع» and reason, and `auto` is the auto-assigner's working (which
+// rule picked the branch, which pool the person came from); the row's own note
+// already says what happened.
+const CHANGE_SKIP = new Set(['cityId', 'regionId', 'assignBefore', 'assignText', 'auto']);
 
 function changeVal(field: string, v: unknown): string {
 	let s = v == null || v === 'null' || v === '' ? '—' : String(v);
 	if (field === 'returnOrder') s = s === 'true' ? 'نعم' : s === 'false' ? 'لا' : s;
-	if (field === 'price' || field === 'weight') {
+	if (field === 'price' || field === 'weight' || field === 'discountAmount') {
 		const n = Number(s);
 		if (!Number.isNaN(n)) s = n.toLocaleString('en-US');
 	}

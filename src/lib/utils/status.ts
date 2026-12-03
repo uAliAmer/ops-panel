@@ -5,7 +5,8 @@ export type StatusClass =
 	| 'completed'
 	| 'success'
 	| 'failed'
-	| 'rejected';
+	| 'rejected'
+	| 'cancelled';
 
 const LABELS: Record<string, string> = {
 	PENDING_REVIEW: 'بانتظار',
@@ -28,6 +29,9 @@ export function getStatusClass(s: string | undefined | null): StatusClass {
 	if (s === 'SENT_TO_CARRIER' || s === 'SUCCESS') return 'success';
 	if (s === 'FAILED') return 'failed';
 	if (s === 'REJECTED') return 'rejected';
+	// Its own class: it fell through to 'pending' and drew an amber dot, which
+	// read as an order still waiting for review.
+	if (s === 'CANCELLED') return 'cancelled';
 	return 'pending';
 }
 
@@ -64,7 +68,8 @@ const STATUS_COLORS: Record<StatusClass, string> = {
 	completed: 'bg-teal-500',
 	success: 'bg-emerald-500',
 	failed: 'bg-rose-500',
-	rejected: 'bg-zinc-400'
+	rejected: 'bg-zinc-400',
+	cancelled: 'bg-red-500'
 };
 
 const STATUS_BADGE_VARIANTS: Record<
@@ -77,7 +82,8 @@ const STATUS_BADGE_VARIANTS: Record<
 	completed: { class: 'bg-teal-500/15 text-teal-700 border-teal-500/30', label: 'مكتمل يدوياً' },
 	success: { class: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30', label: 'تم' },
 	failed: { class: 'bg-rose-500/15 text-rose-700 border-rose-500/30', label: 'فشل' },
-	rejected: { class: 'bg-zinc-500/15 text-zinc-700 border-zinc-500/30', label: 'مرفوض' }
+	rejected: { class: 'bg-zinc-500/15 text-zinc-700 border-zinc-500/30', label: 'مرفوض' },
+	cancelled: { class: 'bg-red-500/15 text-red-700 border-red-500/30', label: 'ملغى' }
 };
 
 export function statusDotClass(s: string | undefined | null): string {

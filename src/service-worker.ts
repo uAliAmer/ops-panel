@@ -21,7 +21,11 @@ sw.addEventListener('install', (event) => {
 	event.waitUntil(
 		caches
 			.open(CACHE)
-			.then((cache) => cache.addAll(PRECACHE))
+			// cache: 'reload' goes past the browser's HTTP cache. Static files are
+			// served with max-age=14400, so a plain addAll re-cached the OLD copy
+			// of any file replaced under the same name — a new sound kept playing
+			// the previous one for hours after the deploy.
+			.then((cache) => cache.addAll(PRECACHE.map((u) => new Request(u, { cache: 'reload' }))))
 			.then(() => sw.skipWaiting())
 	);
 });
@@ -80,9 +84,21 @@ type PushPayload = {
 	body?: string;
 	conversationId?: string;
 	messageId?: string;
-	kind?: 'ROOM' | 'DM' | 'ORDER';
+	/** Chat pushes carry the conversation's kind; order assignment pushes their own. */
+	kind?: 'ROOM' | 'DM' | 'ORDER' | 'ORDER_ASSIGNED' | 'ORDER_NUDGE' | 'ASSIGN_DIGEST';
 	mentioned?: boolean;
+	/** Order assignment: the order the push is about. */
+	orderId?: string;
+	slug?: string;
 };
+
+/** An order assignment push (docs/ORDER_ASSIGNMENT_PLAN.md), not a chat one. */
+const isOrderPush = (p: PushPayload) =>
+	p.kind === 'ORDER_ASSIGNED' || p.kind === 'ORDER_NUDGE' || p.kind === 'ASSIGN_DIGEST';
+
+/** Where an order push lands: the order's own page, or my orders for the digest. */
+const orderUrl = (p: { slug?: string; kind?: string }) =>
+	p.slug ? `${base}/order/${encodeURIComponent(p.slug)}/` : `${base}/?assign=mine`;
 
 /**
  * Where a tap lands. The chat panel is a header control rather than a route, so
@@ -100,6 +116,24 @@ sw.addEventListener('push', (event) => {
 		payload = event.data.json() as PushPayload;
 	} catch {
 		return; // not ours, or malformed — never show a blank notification
+	}
+
+	if (isOrderPush(payload)) {
+		const orderOptions = {
+			body: payload.body ?? '',
+			icon: `${base}/icons/icon-192.png`,
+			badge: `${base}/icons/favicon-48.png`,
+			// One entry per order (the digest is one entry of its own), replaced
+			// rather than stacked when the same order comes up again.
+			tag: payload.orderId ? `order:${payload.orderId}` : 'assign-digest',
+			renotify: true,
+			dir: 'rtl' as const,
+			lang: 'ar',
+			vibrate: [30, 50, 30],
+			data: { kind: payload.kind, slug: payload.slug, url: orderUrl(payload) }
+		} as NotificationOptions;
+		event.waitUntil(sw.registration.showNotification(payload.title || 'طلب لك', orderOptions));
+		return;
 	}
 
 	const options = {
@@ -123,7 +157,25 @@ sw.addEventListener('push', (event) => {
 
 sw.addEventListener('notificationclick', (event) => {
 	event.notification.close();
-	const data = (event.notification.data ?? {}) as { conversationId?: string; url?: string };
+	const data = (event.notification.data ?? {}) as { conversationId?: string; url?: string; kind?: string; slug?: string };
+
+	if (data.kind && isOrderPush({ kind: data.kind as PushPayload['kind'] })) {
+		event.waitUntil(
+			(async () => {
+				const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+				// An open panel opens the order in place; the digest opens my orders.
+				for (const client of clients) {
+					if (new URL(client.url).origin !== sw.location.origin) continue;
+					await client.focus();
+					if (data.slug) client.postMessage({ type: 'order:open', slug: data.slug });
+					else client.postMessage({ type: 'assign:mine' });
+					return;
+				}
+				await sw.clients.openWindow(data.url ?? `${base}/`);
+			})()
+		);
+		return;
+	}
 
 	event.waitUntil(
 		(async () => {

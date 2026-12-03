@@ -46,11 +46,11 @@ export function orderSource(order: Pick<Order, 'storeName' | 'source'>): {
 		if (store === 'dropship') {
 			return {
 				label: 'دروبشيب',
-				class: 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-500/50'
+				class: 'bg-elak/15 text-elak border-elak/45 dark:bg-elak-mint/15 dark:text-elak-mint dark:border-elak-mint/45'
 			};
 		}
 		// The same wholesaler, buying for their own shelf. Purple against
-		// dropship's gold: an operator reads the two channels apart before they
+		// dropship's teal: an operator reads the two channels apart before they
 		// read the label, and what differs between them is who pays the driver.
 		if (store === 'wholesale') {
 			return {

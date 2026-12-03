@@ -493,9 +493,6 @@ export const demoRooms: ChatRoom[] = [
 		messageTtlMinutes: null,
 		pruneByAnyMember: false,
 		restricted: false,
-		hasPasscode: false,
-		locked: false,
-		isOwner: true,
 		lastMessageAt: ago(5),
 		unread: 0
 	}

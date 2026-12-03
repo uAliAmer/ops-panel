@@ -8,16 +8,26 @@
 	 * Knows nothing about WHICH conversation it is — order, room or DM. The
 	 * caller resolves that and hands over an id.
 	 */
-	import { api, type ChatMessage, type ChatUser } from '$lib/api';
+	import { api, type ChatGif, type ChatMessage, type ChatQuote, type ChatUser } from '$lib/api';
 	import { socketStore, type ChatEvent } from '$lib/stores/socket.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { Button } from '$lib/components/ui/button';
-	import { Send, Trash2, AtSign, Loader2, Pencil, Check, CheckCheck, X, Package, Users, Pin } from '@lucide/svelte';
+	import { Send, Trash2, AtSign, Loader2, Pencil, Check, X, Package, Users, Pin, Reply, Copy, ReceiptText, Bot, Smile } from '@lucide/svelte';
+	import GifPicker from '$lib/components/GifPicker.svelte';
+	import EmojiPicker from '$lib/components/EmojiPicker.svelte';
+	import ContextMenu from '$lib/components/ContextMenu.svelte';
+	import { Dialog, DialogContent, DialogTitle, DialogDescription } from '$lib/components/ui/dialog';
+	import { normalizeInvoiceUrl, INVOICE_IN_TEXT } from '$lib/utils/erpInvoiceUrl';
+	import { keepNative, tidy, type MenuItem } from '$lib/stores/contextMenu.svelte';
 	import { toast } from 'svelte-sonner';
-	import { haptic } from '$lib/utils/haptic';
+	import { haptic, copyText } from '$lib/utils/haptic';
 	import { cn } from '$lib/utils';
-	import { avatarFor } from '$lib/utils/avatar';
+	import { avatarFor } from '$lib/utils/avatar.svelte';
+	import { profile } from '$lib/stores/profile.svelte';
+	import { crossfade, fly, scale } from 'svelte/transition';
+	import { cubicOut } from 'svelte/easing';
 	import { formatPrice } from '$lib/utils/format';
+	import { clockTime, dayLabel, sameDay } from '$lib/utils/chatTime';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
 	import { playChatIn, playChatOut } from '$lib/utils/chatSound';
@@ -42,6 +52,14 @@
 		 * that was still covering it, and nothing looked like it had happened.
 		 */
 		onNavigate?: () => void;
+		/**
+		 * The order this thread belongs to (its UUID), when it is an order's.
+		 * Turns on the ERP-link catch below; a room or a DM has no order.
+		 */
+		orderId?: string | null;
+		/** Open this order's edit panel pointing at the invoice-link field. */
+		onPointInvoice?: () => void;
+		invoiceModal?: boolean;
 	};
 	let {
 		conversationId,
@@ -51,7 +69,10 @@
 		placeholder = 'اكتب رسالة… @ لإشارة زميل',
 		emptyText = 'لا توجد رسائل بعد.',
 		autofocus = false,
-		onNavigate
+		onNavigate,
+		orderId = null,
+		onPointInvoice,
+		invoiceModal = $bindable(false)
 	}: Props = $props();
 
 	/** Every route out of a message goes through here, so the caller always hears. */
@@ -62,6 +83,21 @@
 
 	let messages = $state<ChatMessage[]>([]);
 	let draft = $state('');
+	/**
+	 * Sending GIFs is switched off by the owner's call. GIFs already in a
+	 * thread still render; flip this to bring the composer button back.
+	 */
+	const GIFS_ENABLED = false;
+	/**
+	 * The GIF attached to the next message. Picking one does not send it: a GIF
+	 * usually goes with a line of text, so it waits above the box until the
+	 * operator sends — with words, or with Enter on its own.
+	 */
+	let gif = $state<ChatGif | null>(null);
+	let gifOpen = $state(false);
+	let emojiOpen = $state(false);
+	/** The composer row; the GIF picker positions itself against it. */
+	let composer = $state<HTMLDivElement | null>(null);
 	let loading = $state(true);
 	let sending = $state(false);
 	let users = $state<ChatUser[]>([]);
@@ -87,9 +123,17 @@
 	/** TTL and name of the conversation, as the message page reported them. */
 	let convMeta = $state<{ messageTtlMinutes: number | null } | null>(null);
 
-	/** Where every OTHER member has read up to, for the ticks on your own lines. */
+	/** Where every OTHER member has read up to, for the seen faces under the lines. */
 	let readers = $state<{ userId: string; name: string; lastReadAt: string | null }[]>([]);
 	let editingId = $state<string | null>(null);
+	/**
+	 * The line the next message answers. In the room an answer like «تمام ارسله»
+	 * lost what it was about as soon as two other lines landed between them; the
+	 * quote rides above the answer and a tap goes back to the original.
+	 */
+	let replyingTo = $state<ChatMessage | null>(null);
+	/** The original just jumped to, lit for a moment so the eye lands on it. */
+	let flashId = $state<string | null>(null);
 	let editDraft = $state('');
 	let savingEdit = $state(false);
 	// userId → the timer that clears them. A typing hint has to expire on its
@@ -150,11 +194,12 @@
 	// mirrored so the composer is absent rather than failing on submit.
 	const canPost = $derived(auth.user?.role === 'ADMIN' || auth.user?.role === 'OPERATOR');
 
-	const typingNames = $derived(
+	const typingPeople = $derived(
 		Object.keys(typingUntil)
-			.map((id) => users.find((u) => u.id === id)?.name)
-			.filter(Boolean) as string[]
+			.map((id) => ({ id, name: users.find((u) => u.id === id)?.name ?? '' }))
+			.filter((p) => p.name)
 	);
+	const typingNames = $derived(typingPeople.map((p) => p.name));
 
 	/**
 	 * "Everyone", offered like a colleague.
@@ -245,14 +290,81 @@
 	});
 
 	/**
-	 * How many other members have read up to this message. A thread's ticks are
-	 * per message rather than a single "seen" on the last one, because an
-	 * operator scrolls back to ask why something was not picked up and needs to
-	 * know whether THAT message was seen.
+	 * Who has seen what, the way Instagram shows it: each colleague's face sits
+	 * under the LAST message they have seen, and moves down as they read on. A
+	 * face under a line says they saw it and everything above it, which answers
+	 * "was THAT message seen?" when scrolling back, without a tick on every line.
+	 *
+	 * Writing a line counts as having seen it and everything above it — sending
+	 * does not move the author's lastReadAt, so without this a colleague who had
+	 * just answered sat one line up, under the message they were answering.
+	 * Someone whose last read is older than the loaded page has no line to sit
+	 * under and is simply not shown.
 	 */
-	function readCount(m: ChatMessage) {
-		const at = new Date(m.createdAt).getTime();
-		return readers.filter((r) => r.lastReadAt && new Date(r.lastReadAt).getTime() >= at).length;
+	type Reader = { userId: string; name: string; lastReadAt: string | null };
+	const seenAt = $derived.by(() => {
+		const out: Record<string, Reader[]> = {};
+		for (const r of readers) {
+			const t = r.lastReadAt ? new Date(r.lastReadAt).getTime() : -Infinity;
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const m = messages[i];
+				if (m.authorId === r.userId || new Date(m.createdAt).getTime() <= t) {
+					(out[m.id] ??= []).push(r);
+					break;
+				}
+			}
+		}
+		return out;
+	});
+	/** More faces than this collapse into a «+N». */
+	const SEEN_FACES = 6;
+	// A face that moves from one line to the next slides there instead of
+	// blinking out and in, so the eye follows who just read on.
+	const [sendFace, receiveFace] = crossfade({
+		duration: 260,
+		easing: cubicOut,
+		fallback: (node) => scale(node, { duration: 180, start: 0.4 })
+	});
+
+	/**
+	 * The quote to draw above a reply. The original as it stands in the loaded
+	 * thread wins over the server's copy, so an edit or a delete shows in every
+	 * answer to it at once; the copy covers an original older than the page.
+	 */
+	function quoteOf(m: ChatMessage): ChatQuote | null {
+		if (!m.replyTo) return null;
+		const live = messages.find((x) => x.id === m.replyTo!.id);
+		return live
+			? { id: live.id, authorId: live.authorId, body: live.body, media: live.media, deletedAt: live.deletedAt, createdAt: live.createdAt, author: live.author }
+			: m.replyTo;
+	}
+
+	const quoteText = (q: { body: string | null; media?: ChatGif | null; deletedAt?: string | null }) =>
+		q.deletedAt || (q.body === null && !q.media)
+			? 'حُذفت الرسالة'
+			: q.body?.trim()
+				? q.body.replace(/\s+/g, ' ').trim()
+				: 'GIF 🎞️';
+
+	function startReply(m: ChatMessage) {
+		if (editingId) cancelEdit();
+		replyingTo = m;
+		haptic(8);
+		requestAnimationFrame(() => input?.focus());
+	}
+
+	/** Go to the line a reply quotes, and light it up for a moment. */
+	function jumpTo(id: string) {
+		const el = box?.querySelector<HTMLElement>(`[data-mid="${id}"]`);
+		if (!el || !box) {
+			toast.info('الرسالة الأصلية أقدم مما هو معروض');
+			return;
+		}
+		box.scrollTo({ top: Math.max(0, el.offsetTop - box.offsetTop - 48), behavior: 'smooth' });
+		flashId = id;
+		setTimeout(() => {
+			if (flashId === id) flashId = null;
+		}, 1400);
 	}
 
 	/** Put the divider near the top, with a little of the read history above it. */
@@ -292,12 +404,23 @@
 			threshold: 0.05
 		});
 		io.observe(el);
-		const onVis = () => (tabVisible = document.visibilityState === 'visible');
+		const onVis = () => {
+			tabVisible = document.visibilityState === 'visible';
+			// Coming back is the other end of a gap: a hidden window is frozen
+			// within seconds on desktop Chrome, and the socket it was holding
+			// was dropped by the server long before anyone looked again.
+			if (tabVisible) void catchUp();
+		};
 		onVis();
+		// A PWA window moved behind another one is not always "hidden", but it
+		// is throttled the same way, so regaining focus counts too.
+		const onFocus = () => void catchUp();
 		document.addEventListener('visibilitychange', onVis);
+		window.addEventListener('focus', onFocus);
 		return () => {
 			io.disconnect();
 			document.removeEventListener('visibilitychange', onVis);
+			window.removeEventListener('focus', onFocus);
 		};
 	});
 
@@ -309,29 +432,49 @@
 		void api.chatMarkRead(id);
 	});
 
-	$effect(() => {
-		const id = conversationId;
-		if (!id) {
-			messages = [];
-			loading = false;
-			return;
-		}
-		let alive = true;
-		loading = true;
-		socketStore.joinConversation(id);
+	/** Bumped on every load; a reply from an older one is dropped on arrival. */
+	let loadSeq = 0;
+	let lastLoadAt = 0;
+	let catchingUp = false;
 
-		(async () => {
-			try {
-				const page = await api.chatMessages(id);
-				if (!alive) return;
-				messages = page.data?.messages ?? [];
+	/**
+	 * Read the conversation back from the server.
+	 *
+	 * `silent` is the catch-up read, and it is deliberately invisible: no
+	 * spinner, no jump to the end, no unread divider moved. The operator is
+	 * looking at the thread while it runs, and a screen that blinks and scrolls
+	 * itself every time the connection wobbles is worse than one that is a few
+	 * seconds behind. Messages that turn up land in the list and count towards
+	 * the unread pill exactly as a live one would.
+	 */
+	async function loadMessages(id: string, { silent = false } = {}) {
+		const seq = ++loadSeq;
+		if (!silent) loading = true;
+		const follow = silent && atBottom();
+		const knownBefore = silent ? new Set(messages.map((m) => m.id)) : null;
+		try {
+			const page = await api.chatMessages(id);
+			// A newer load started, or the caller moved to another conversation.
+			if (seq !== loadSeq || id !== conversationId) return;
+			const next = page.data?.messages ?? [];
+			readers = page.data?.readers ?? [];
+			convMeta = page.data?.conversation ?? null;
+			messages = next;
+			lastLoadAt = Date.now();
 
+			if (silent && knownBefore) {
+				const added = next.filter(
+					(m) => !knownBefore.has(m.id) && m.authorId !== auth.user?.id
+				).length;
+				if (added) {
+					if (follow) scrollToEnd();
+					else pendingNew += added;
+				}
+			} else {
 				// Your own messages never count as unread — you wrote them.
-				readers = page.data?.readers ?? [];
-				convMeta = page.data?.conversation ?? null;
 				const readUpTo = page.data?.lastReadAt ? new Date(page.data.lastReadAt).getTime() : 0;
 				firstUnreadId =
-					messages.find(
+					next.find(
 						(m) => m.authorId !== auth.user?.id && new Date(m.createdAt).getTime() > readUpTo
 					)?.id ?? null;
 
@@ -341,22 +484,79 @@
 				if (firstUnreadId) scrollToUnread();
 				else scrollToEnd();
 
-				// Opening a conversation is reading it — unless it opened somewhere
-				// nobody is looking, which is every other order in a list.
-				if (messages.length && beingRead) void api.chatMarkRead(id);
 				// After the list paints, so the caret is not scrolled away from.
 				if (autofocus && canPost) requestAnimationFrame(() => input?.focus());
-			} catch {
-				if (alive) toast.error('تعذّر تحميل الرسائل');
-			} finally {
-				if (alive) loading = false;
 			}
-		})();
+
+			// Opening a conversation is reading it — unless it opened somewhere
+			// nobody is looking, which is every other order in a list.
+			if (next.length && beingRead) void api.chatMarkRead(id);
+		} catch {
+			if (!silent && seq === loadSeq) toast.error('تعذّر تحميل الرسائل');
+		} finally {
+			if (!silent && seq === loadSeq) loading = false;
+		}
+	}
+
+	/**
+	 * Re-read after a gap in the live feed.
+	 *
+	 * The socket replays nothing: every message the server sent while this tab
+	 * was disconnected — a frozen PWA window on Windows, a tunnel, a backend
+	 * rebuild — is gone as far as the client is concerned, and the thread sat
+	 * there looking dead until it was closed and opened again. Meanwhile the
+	 * push notification DID arrive, because the backend only pushes to members
+	 * it cannot see in the room, so the gap announced itself on the desktop and
+	 * nowhere else. This is the repair.
+	 */
+	const CATCHUP_MIN_GAP_MS = 3000;
+	async function catchUp(force = false) {
+		const id = conversationId;
+		if (!id || catchingUp || loading) return;
+		if (!force && Date.now() - lastLoadAt < CATCHUP_MIN_GAP_MS) return;
+		catchingUp = true;
+		try {
+			await loadMessages(id, { silent: true });
+		} finally {
+			catchingUp = false;
+		}
+	}
+
+	$effect(() => {
+		const id = conversationId;
+		if (!id) {
+			messages = [];
+			loading = false;
+			return;
+		}
+		socketStore.joinConversation(id);
+		void loadMessages(id);
 
 		return () => {
-			alive = false;
+			loadSeq++;
 			socketStore.leaveConversation(id);
 		};
+	});
+
+	// The connection came back — a reconnect is exactly the hole this repairs,
+	// so it does not wait out the throttle.
+	$effect(() => socketStore.onReconnect(() => void catchUp(true)));
+
+	/**
+	 * Safety net, and the reason it is unconditional: a socket can be up and
+	 * still be deaf. The server's room membership dies with the socket it was
+	 * on, so a reconnect that raced the re-join, or a join refused while the
+	 * membership row was being written, leaves a connection that looks healthy
+	 * and receives nothing for this conversation. Thirty seconds, only while
+	 * the thread is actually being looked at — the same rhythm `useRefresh`
+	 * gives the order lists.
+	 */
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const timer = setInterval(() => {
+			if (beingRead) void catchUp();
+		}, 30_000);
+		return () => clearInterval(timer);
 	});
 
 	$effect(() => {
@@ -382,9 +582,14 @@
 			if (m.conversationId !== conversationId) return;
 			messages = messages.map((x) => (x.id === m.id ? (m as ChatMessage) : x));
 		});
-		const offDel = socketStore.onChatDeleted(({ id }) => {
+		const offDel = socketStore.onChatDeleted(({ id, gone }) => {
+			// `gone`: removed outright (an assignment undone), not a soft delete.
+			if (gone) {
+				messages = messages.filter((x) => x.id !== id);
+				return;
+			}
 			messages = messages.map((x) =>
-				x.id === id ? { ...x, body: null, deletedAt: new Date().toISOString() } : x
+				x.id === id ? { ...x, body: null, media: null, deletedAt: new Date().toISOString() } : x
 			);
 		});
 		const offPinned = socketStore.onChatPinned(({ conversationId: cid, messageId }) => {
@@ -599,15 +804,91 @@
 		return ids;
 	}
 
+	/**
+	 * An ERP invoice link typed or pasted into an ORDER's chat.
+	 *
+	 * Operators used to park the link here and copy it into the invoice field
+	 * later, when they got to the order — and an order packed before then
+	 * raised a second invoice, because the link was only ever a message. So
+	 * the composer catches one the moment it appears and says where it belongs —
+	 * and shows them, rather than putting it there (showInvoicePlace). A modal,
+	 * with the side-eye dog: it has to be seen, and a joke lands the lesson
+	 * without a scolding. Asked once per link — «أرسله كرسالة» or closing it
+	 * leaves the operator to send it as they meant.
+	 */
+	const draftInvoice = $derived.by(() => {
+		if (!orderId || !canPost || !onPointInvoice) return null;
+		const m = draft.match(INVOICE_IN_TEXT);
+		const url = m ? normalizeInvoiceUrl(m[0]) : null;
+		return url ? { raw: m![0], url } : null;
+	});
+	const CAUGHT_GIF = 'https://static.klipy.com/ii/2711dd8a75a85be822d136ec94899b3f/54/b4/VyMh86ko.webp';
+	let invoicePrompted = $state<string | null>(null);
+	// Once per link: at once when pasted, and when TYPED only after the typing
+	// pauses. Asking at the sixth digit took the focus mid-word — and the next
+	// keystroke, a space, pressed «ضعه في مكانه» and saved half a link.
+	let invoicePasted = false;
+	function promptInvoice(url: string) {
+		invoicePrompted = url;
+		invoiceModal = true;
+		haptic([20, 40, 20]);
+	}
+	$effect(() => {
+		const url = draftInvoice?.url;
+		const pasted = invoicePasted;
+		invoicePasted = false;
+		if (!url) {
+			invoicePrompted = null;
+			invoiceModal = false;
+			return;
+		}
+		if (url === invoicePrompted) return;
+		if (pasted) {
+			promptInvoice(url);
+			return;
+		}
+		const timer = setTimeout(() => promptInvoice(url), 1000);
+		return () => clearTimeout(timer);
+	});
+
+	/**
+	 * «أرني مكانه»: the link goes to the clipboard and out of the message, and
+	 * the order's edit panel opens on the field it belongs in, pointing. The
+	 * operator pastes it there themselves — nothing is saved for them, so the
+	 * next link goes to the right place without the dog.
+	 */
+	async function showInvoicePlace() {
+		if (!draftInvoice) return;
+		const { raw, url } = draftInvoice;
+		const id = orderId;
+		if (!(await copyText(url))) {
+			toast.error('تعذّر نسخ رابط الفاتورة. الرابط ما زال في الرسالة.');
+			return;
+		}
+		if (!invoiceModal || orderId !== id || draftInvoice?.url !== url) return;
+		draft = draft.replace(raw, '').replace(/[ \t]{2,}/g, ' ').trim();
+		growComposer();
+		invoiceModal = false;
+		onPointInvoice?.();
+	}
+
 	async function send() {
 		const body = draft.trim();
-		if (!body || !conversationId || sending) return;
+		if ((!body && !gif) || !conversationId || sending) return;
+		if (invoiceModal) return;
+		if (draftInvoice && draftInvoice.url !== invoicePrompted) {
+			promptInvoice(draftInvoice.url);
+			return;
+		}
 		sending = true;
 		try {
-			const res = await api.chatSend(conversationId, body, mentionedIds(body));
+			const res = await api.chatSend(conversationId, body, mentionedIds(body), gif, replyingTo?.id ?? null);
 			if (res.success && res.data) {
 				messages = upsert(messages, res.data);
 				draft = '';
+				gif = null;
+				replyingTo = null;
+				gifOpen = false;
 				mentionOpen = false;
 				growComposer();
 				scrollToEnd();
@@ -622,6 +903,52 @@
 		} finally {
 			sending = false;
 		}
+	}
+
+	function toggleGif() {
+		if (gifOpen) {
+			gifOpen = false;
+			return;
+		}
+		mentionOpen = false;
+		emojiOpen = false;
+		gifOpen = true;
+		haptic(8);
+	}
+
+	function toggleEmoji() {
+		if (emojiOpen) {
+			emojiOpen = false;
+			requestAnimationFrame(() => input?.focus());
+			return;
+		}
+		mentionOpen = false;
+		gifOpen = false;
+		emojiOpen = true;
+		haptic(8);
+	}
+
+	/** An emoji goes in at the caret (over a selection), and the caret after it. */
+	function insertEmoji(e: string) {
+		const el = input;
+		const start = el?.selectionStart ?? draft.length;
+		const end = el?.selectionEnd ?? draft.length;
+		draft = draft.slice(0, start) + e + draft.slice(end);
+		const caret = start + e.length;
+		requestAnimationFrame(() => {
+			if (!el) return;
+			el.setSelectionRange(caret, caret);
+			// The picker keeps the focus for the next pick; the box grows meanwhile.
+			growComposer();
+		});
+	}
+
+	function pickGif(g: ChatGif) {
+		gif = g;
+		gifOpen = false;
+		haptic(8);
+		// Back to the box: the next thing is the caption, or Enter.
+		requestAnimationFrame(() => input?.focus());
 	}
 
 	/**
@@ -656,7 +983,8 @@
 
 	async function saveEdit(m: ChatMessage) {
 		const body = editDraft.trim();
-		if (!body || savingEdit) return;
+		// A GIF's caption may be cleared; a text message may not be emptied.
+		if ((!body && !m.media) || savingEdit) return;
 		if (body === m.body) return cancelEdit();
 		savingEdit = true;
 		try {
@@ -702,14 +1030,135 @@
 		try {
 			await api.chatDelete(m.id);
 			messages = messages.map((x) =>
-				x.id === m.id ? { ...x, body: null, deletedAt: new Date().toISOString() } : x
+				x.id === m.id ? { ...x, body: null, media: null, deletedAt: new Date().toISOString() } : x
 			);
 		} catch (err) {
 			toast.error((err as Error).message || 'تعذّر الحذف');
 		}
 	}
 
+	/**
+	 * Swipe a line sideways to answer it, the way a phone chat does. Either
+	 * direction: in RTL nobody agrees which way "toward the middle" is, and a
+	 * wrong guess reads as the gesture not working. Only a gesture that starts
+	 * out mostly sideways is taken — anything else is the thread scrolling —
+	 * and the row has touch-action: pan-y, so the browser keeps the vertical.
+	 */
+	const SWIPE_AT = 56;
+	function swipeReply(node: HTMLElement, m: ChatMessage) {
+		let msg = m;
+		let x0 = 0;
+		let y0 = 0;
+		let dx = 0;
+		let decided = false;
+		let active = false;
+		let armed = false;
+		const icon = node.querySelector<HTMLElement>('[data-swipe-icon]');
+		const parts = () => [...node.children].filter((c) => c !== icon) as HTMLElement[];
+		const move = (px: number, animate: boolean) => {
+			for (const c of parts()) {
+				c.style.transition = animate ? 'transform 180ms ease-out' : 'none';
+				c.style.transform = px ? `translateX(${px}px)` : '';
+			}
+			if (icon) {
+				icon.style.opacity = String(Math.min(1, Math.abs(px) / SWIPE_AT));
+				icon.style.left = px > 0 ? '4px' : '';
+				icon.style.right = px < 0 ? '4px' : '';
+				icon.style.transform = `translateY(-50%) scale(${Math.abs(px) >= SWIPE_AT ? 1.15 : 0.85})`;
+			}
+		};
+		const start = (e: TouchEvent) => {
+			if (!canPost || msg.deletedAt || editingId === msg.id || e.touches.length !== 1) return;
+			x0 = e.touches[0].clientX;
+			y0 = e.touches[0].clientY;
+			dx = 0;
+			decided = active = armed = false;
+		};
+		const track = (e: TouchEvent) => {
+			if (!x0 && !y0) return;
+			const ddx = e.touches[0].clientX - x0;
+			const ddy = e.touches[0].clientY - y0;
+			if (!decided) {
+				if (Math.abs(ddx) < 8 && Math.abs(ddy) < 8) return;
+				decided = true;
+				active = Math.abs(ddx) > Math.abs(ddy) * 1.3;
+			}
+			if (!active) return;
+			// Past the trigger it drags with resistance, so it feels like a pull
+			// that has caught rather than a row sliding off the screen.
+			const a = Math.abs(ddx);
+			dx = Math.sign(ddx) * (a <= SWIPE_AT ? a : SWIPE_AT + (a - SWIPE_AT) * 0.25);
+			if (!armed && Math.abs(dx) >= SWIPE_AT) {
+				armed = true;
+				haptic(10);
+			} else if (armed && Math.abs(dx) < SWIPE_AT) armed = false;
+			move(dx, false);
+		};
+		const end = () => {
+			if (active && armed) startReply(msg);
+			if (active) move(0, true);
+			x0 = y0 = 0;
+			decided = active = armed = false;
+		};
+		node.addEventListener('touchstart', start, { passive: true });
+		node.addEventListener('touchmove', track, { passive: true });
+		node.addEventListener('touchend', end);
+		node.addEventListener('touchcancel', end);
+		return {
+			update(next: ChatMessage) {
+				msg = next;
+			},
+			destroy() {
+				node.removeEventListener('touchstart', start);
+				node.removeEventListener('touchmove', track);
+				node.removeEventListener('touchend', end);
+				node.removeEventListener('touchcancel', end);
+			}
+		};
+	}
+
+	/**
+	 * Right-click on a line: everything that can be done to it, in one place.
+	 * (Android's long-press raises the same event, so it gets the menu too.)
+	 * The shared ContextMenu, drawn here rather than by the layout's host: in the
+	 * chat sheet a bits-ui focus trap would swallow clicks on anything outside.
+	 */
+	let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+	function openMenu(e: MouseEvent, m: ChatMessage) {
+		if (m.deletedAt || editingId === m.id || keepNative(e)) return;
+		e.preventDefault();
+		e.stopPropagation();
+		const own = m.authorId === auth.user?.id;
+		menu = {
+			x: e.clientX,
+			y: e.clientY,
+			items: tidy([
+				...(canPost ? [{ label: 'رد', icon: Reply, onSelect: () => startReply(m) }] : []),
+				...(m.body ? [{ label: 'نسخ النص', icon: Copy, onSelect: () => copyBody(m) }] : []),
+				{ separator: true },
+				...(canPost
+					? [{ label: m.pinnedAt ? 'إلغاء التثبيت' : 'تثبيت', icon: Pin, onSelect: () => togglePin(m) }]
+					: []),
+				...(editable(m) ? [{ label: 'تعديل', icon: Pencil, onSelect: () => startEdit(m) }] : []),
+				...(own ? [{ separator: true } as const, { label: 'حذف', icon: Trash2, danger: true, onSelect: () => remove(m) }] : [])
+			])
+		};
+	}
+
+	async function copyBody(m: ChatMessage) {
+		try {
+			await navigator.clipboard.writeText(m.body ?? '');
+			toast.success('نُسخ النص');
+		} catch {
+			toast.error('تعذّر النسخ');
+		}
+	}
+
 	function onKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && replyingTo && !mentionOpen) {
+			replyingTo = null;
+			return;
+		}
 		if (e.key !== 'Enter' || mentionOpen) return;
 		// On a keyboard: Enter sends, Shift+Enter breaks the line — what anyone
 		// typing at a desk expects. On a touch device Enter is the on-screen
@@ -734,13 +1183,9 @@
 		a.authorId === b.authorId &&
 		Math.abs(new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()) < GROUP_MS;
 
-	const timeOf = (iso: string) =>
-		new Date(iso).toLocaleString('ar-IQ', {
-			hour: '2-digit',
-			minute: '2-digit',
-			day: '2-digit',
-			month: '2-digit'
-		});
+	// Only the clock on a message; the day is the divider above its first line
+	// of that day (utils/chatTime).
+	const timeOf = clockTime;
 </script>
 
 <!-- px-1: overflow-y:auto also clips horizontally, and the meta row of your own
@@ -759,7 +1204,7 @@
 		}}
 	>
 		<Pin class="size-3 shrink-0 fill-current" />
-		<span class="truncate">{pinned.body}</span>
+		<span class="truncate">{pinned.body || 'GIF 🎞️'}</span>
 	</button>
 {/if}
 
@@ -782,9 +1227,19 @@
 			<!-- The avatar is dropped inside a group: a column of the same face down
 			     a back-and-forth is noise, and the gap is what makes a change of
 			     speaker visible. -->
-			{@const runs = sameGroup(prev, m)}
+			{@const runs = !!prev && sameGroup(prev, m) && sameDay(prev.createdAt, m.createdAt)}
 			<!-- The time is shown once, on the last message of the group. -->
-			{@const showTime = !sameGroup(m, next)}
+			{@const showTime = !next || !sameGroup(m, next) || !sameDay(m.createdAt, next.createdAt)}
+			{#if !prev || !sameDay(prev.createdAt, m.createdAt)}
+				<!-- The day, once, above its first line: «Today», «Yesterday», «25 November». -->
+				<div class="flex justify-center py-1.5">
+					<span
+						dir="ltr"
+						class="bg-muted text-muted-foreground rounded-full px-2.5 py-0.5 text-[10px] font-bold"
+						>{dayLabel(m.createdAt)}</span
+					>
+				</div>
+			{/if}
 			{#if firstUnreadId === m.id}
 				<div class="flex items-center gap-2 py-1">
 					<span class="h-px flex-1 bg-rose-500/40"></span>
@@ -792,31 +1247,102 @@
 					<span class="h-px flex-1 bg-rose-500/40"></span>
 				</div>
 			{/if}
+			{#if m.meta?.bot}
+				<!-- «المساعد»'s note (backend services/orderBot.js): who this order was
+				     handed to, and the reminders while it waits. An internal note, not a
+				     colleague's line — drawn across the thread rather than as a bubble
+				     on a side, with no avatar to open and nothing to edit or answer. -->
+				<div
+					data-mid={m.id}
+					role="note"
+					class={cn(
+						'mx-auto w-full max-w-[92%] rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3 py-2 text-sm leading-relaxed transition-shadow duration-500',
+						m.meta.type === 'ESCALATED' && 'border-rose-500/30 bg-rose-500/[0.06]',
+						flashId === m.id && 'ring-2 ring-amber-500/80'
+					)}
+				>
+					<div class="text-muted-foreground mb-0.5 flex items-center gap-1.5 text-[11px] font-black">
+						<Bot class="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+						<span>{m.author?.name ?? 'المساعد'}</span>
+						<span class="opacity-60">· ملاحظة داخلية</span>
+						<span dir="ltr" class="ms-auto font-semibold tabular-nums opacity-70">{timeOf(m.createdAt)}</span>
+					</div>
+					<span class="break-words whitespace-pre-wrap"
+						>{#each segments(m.body ?? '', auth.user?.name) as seg}{#if seg.kind === 'mention'}<span
+									class={cn(
+										'rounded px-1 font-black',
+										seg.self
+											? 'bg-amber-500/25 text-amber-800 dark:text-amber-300'
+											: 'bg-sky-500/15 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
+									)}>{seg.text}</span
+								>{:else if seg.kind === 'link'}{seg.text}{:else}{seg.text}{/if}{/each}</span
+					>
+				</div>
+			{:else}
 			<div
 				data-mid={m.id}
-				class={cn('flex gap-2', mine ? 'flex-row' : 'flex-row-reverse', runs && '-mt-1')}
+				role="article"
+				use:swipeReply={m}
+				oncontextmenu={(e) => openMenu(e, m)}
+				class={cn('relative flex touch-pan-y gap-2', mine ? 'flex-row' : 'flex-row-reverse', runs && '-mt-1')}
 			>
+				<!-- Revealed by a swipe; the handler moves it to the uncovered side. -->
+				<span
+					data-swipe-icon
+					class="bg-primary/15 text-primary pointer-events-none absolute top-1/2 rounded-full p-1.5 opacity-0 transition-transform"
+					aria-hidden="true"
+				>
+					<Reply class="size-4" />
+				</span>
 				{#if !mine}
 					<div class="w-7 shrink-0">
 						{#if !runs}
-							<img
-								src={avatarFor(m.author?.name)}
-								alt=""
-								loading="lazy"
-								class="size-7 rounded-full ring-1 ring-border/60"
-							/>
+							<button
+								type="button"
+								class="block rounded-full transition-transform hover:scale-110 active:scale-95"
+								aria-label={`ملف ${m.author?.name ?? ''}`}
+								onclick={() => profile.show(m.author?.id ?? m.authorId, m.author?.name)}
+							>
+								<img
+									src={avatarFor(m.author?.name)}
+									alt=""
+									loading="lazy"
+									class="size-7 rounded-full ring-1 ring-border/60"
+								/>
+							</button>
 						{/if}
 					</div>
 				{/if}
 				<div class={cn('flex min-w-0 flex-1 flex-col gap-0.5', mine ? 'items-start' : 'items-end')}>
 				<div
 					class={cn(
-						'max-w-[85%] rounded-2xl px-3 py-2 text-sm leading-relaxed',
-						mine ? 'bg-primary/10 ring-1 ring-primary/20' : 'bg-secondary/70 ring-1 ring-border/50'
+						'max-w-[85%] rounded-2xl px-3 py-2 text-sm leading-relaxed transition-shadow duration-500',
+						mine ? 'bg-primary/10 ring-1 ring-primary/20' : 'bg-secondary/70 ring-1 ring-border/50',
+						flashId === m.id && 'ring-2 ring-amber-500/80'
 					)}
 				>
 					{#if !mine && !runs}
 						<div class="text-muted-foreground mb-0.5 text-[11px] font-black">{m.author?.name}</div>
+					{/if}
+					{#if m.replyTo && !m.deletedAt}
+						{@const quote = quoteOf(m)!}
+						<!-- What this answers, inside the bubble so it reads as part of
+						     the message. A tap goes back to the original. -->
+						<button
+							type="button"
+							class="bg-background/60 hover:bg-background/90 border-primary/50 mb-1.5 block w-full min-w-40 rounded-lg border-s-[3px] px-2 py-1 text-right transition-colors"
+							onclick={() => jumpTo(quote.id)}
+						>
+							<span class="text-primary block text-[10px] font-black">
+								{quote.authorId === auth.user?.id ? 'أنت' : quote.author?.name}
+							</span>
+							<span
+								class={cn(
+									'text-muted-foreground line-clamp-2 text-xs',
+									quote.deletedAt && 'italic'
+								)}>{quoteText(quote)}</span
+							>
+						</button>
 					{/if}
 					{#if editingId === m.id}
 						<!-- Edited in place, in the bubble: moving the text to the composer
@@ -845,7 +1371,7 @@
 							<button
 								type="button"
 								class="inline-flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-bold text-primary-foreground disabled:opacity-50"
-								disabled={savingEdit || !editDraft.trim()}
+								disabled={savingEdit || (!editDraft.trim() && !m.media)}
 								onclick={() => saveEdit(m)}
 							>
 								<Check class="size-3" /> حفظ
@@ -861,6 +1387,21 @@
 					{:else if m.deletedAt || m.body === null}
 						<span class="text-muted-foreground text-xs italic">حُذفت الرسالة</span>
 					{:else}
+						{#if m.media?.kind === 'gif'}
+							<!-- Sized before it loads (aspect-ratio from the stored
+							     dimensions), so a GIF arriving does not shove the thread
+							     down after the scroller has already gone to the end. -->
+							<img
+								src={m.media.url}
+								alt={m.media.title || 'GIF'}
+								loading="lazy"
+								decoding="async"
+								class={cn('bg-secondary/60 block w-60 max-w-full rounded-xl object-cover', m.body && 'mb-1.5')}
+								style={m.media.width && m.media.height
+									? `aspect-ratio: ${m.media.width} / ${m.media.height}`
+									: undefined}
+							/>
+						{/if}
 						<span class="break-words whitespace-pre-wrap"
 							>{#each segments(m.body, auth.user?.name) as seg}{#if seg.kind === 'mention'}<span
 										class={cn(
@@ -889,7 +1430,7 @@
 					{/if}
 
 					{#if editingId !== m.id}
-						<!-- Time, ticks and the controls live INSIDE the bubble, the way a
+						<!-- Time and the controls live INSIDE the bubble, the way a
 						     chat app puts them: they belong to the message, not to the gap
 						     under it. It also takes the tick away from the scroller's edge,
 						     which is what kept shaving its corner off. -->
@@ -897,10 +1438,21 @@
 							class="mt-1 flex items-center justify-end gap-1.5 text-[10px] leading-none opacity-70"
 						>
 							{#if showTime}
-								<span class="tabular-nums">{timeOf(m.createdAt)}</span>
+								<span dir="ltr" class="tabular-nums">{timeOf(m.createdAt)}</span>
 							{/if}
 							{#if m.editedAt && !m.deletedAt}
 								<span>عُدّلت</span>
+							{/if}
+							{#if canPost && !m.deletedAt}
+								<button
+									type="button"
+									class="hover:text-primary"
+									aria-label="رد"
+									title="رد على هذه الرسالة"
+									onclick={() => startReply(m)}
+								>
+									<Reply class="size-3 shrink-0 overflow-visible" />
+								</button>
 							{/if}
 							{#if canPost && !m.deletedAt}
 								<!-- Anyone who can post can pin: the card it feeds is the
@@ -934,21 +1486,6 @@
 								>
 									<Trash2 class="size-3 shrink-0 overflow-visible" />
 								</button>
-								{@const seen = readCount(m)}
-								<span
-									class={cn(
-										'inline-flex shrink-0 items-center gap-0.5',
-										seen > 0 && 'text-sky-600 dark:text-sky-400'
-									)}
-									title={seen > 0 ? `قرأها ${seen}` : 'أُرسلت'}
-								>
-									{#if seen > 0}
-										<CheckCheck class="size-3.5 shrink-0 overflow-visible" />
-										{#if readers.length > 1}<span class="tabular-nums">{seen}</span>{/if}
-									{:else}
-										<Check class="size-3.5 shrink-0 overflow-visible" />
-									{/if}
-								</span>
 							{/if}
 						</span>
 					{/if}
@@ -978,6 +1515,33 @@
 
 				</div>
 			</div>
+			{/if}
+			{@const faces = seenAt[m.id] ?? []}
+			{#if faces.length}
+				<!-- Always on the reader's own side (the start, in RTL), whoever wrote
+				     the line: one column the faces travel down as people read on. -->
+				<div
+					class="-mt-1 flex items-center justify-start gap-0.5 px-1"
+					title={`شاهدها ${faces.map((r) => r.name).join('، ')}`}
+				>
+					{#each faces.slice(0, SEEN_FACES) as r (r.userId)}
+						<!-- A 20px face, with a padded hit area so a thumb can open it. -->
+						<button
+							type="button"
+							class="-m-1 rounded-full p-1 transition-transform hover:scale-110 active:scale-95"
+							aria-label={`ملف ${r.name}`}
+							in:receiveFace={{ key: r.userId }}
+							out:sendFace={{ key: r.userId }}
+							onclick={() => profile.show(r.userId, r.name)}
+						>
+							<img src={avatarFor(r.name)} alt={r.name} loading="lazy" class="ring-background block size-5 rounded-full ring-2" />
+						</button>
+					{/each}
+					{#if faces.length > SEEN_FACES}
+						<span class="text-muted-foreground text-[10px] font-bold tabular-nums">+{faces.length - SEEN_FACES}</span>
+					{/if}
+				</div>
+			{/if}
 		{/each}
 	{/if}
 </div>
@@ -1005,17 +1569,96 @@
 	</p>
 {/if}
 
+{#if menu}
+	<ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => (menu = null)} />
+{/if}
+
+<Dialog bind:open={invoiceModal}>
+	<!-- No button takes the focus on open: a keystroke still in flight from the
+	     composer must not be able to press one. -->
+	<DialogContent
+		class="max-w-sm gap-3 overflow-hidden p-0"
+		dir="rtl"
+		onOpenAutoFocus={(e: Event) => e.preventDefault()}
+	>
+		<img
+			src={CAUGHT_GIF}
+			alt="كلب ينظر بطرف عينه"
+			width="498"
+			height="372"
+			class="bg-muted aspect-[498/372] w-full object-cover"
+		/>
+		<div class="space-y-1.5 px-5">
+			<!-- 🫵 drawn as an image: it is newer than Windows 10's emoji font, where
+			     the character alone would be an empty box. alt keeps the emoji. -->
+			<DialogTitle class="flex items-center gap-1.5 text-lg font-black">
+				لزمتك
+				<img
+					src="https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/svg/1faf5.svg"
+					alt="🫵"
+					class="inline-block size-6"
+				/>
+			</DialogTitle>
+			<DialogDescription class="text-sm leading-relaxed">
+				هذا <span class="text-foreground font-bold">رابط فاتورة ERP</span> — مكانه مو المحادثة، مكانه حقل
+				<span class="text-foreground font-bold">«رابط فاتورة يدوية»</span> في تعديل الطلب. هناك يُحسب، ولا
+				تُنشأ فاتورة ثانية عند التجهيز.
+				<span class="text-foreground mt-1.5 block font-semibold">اضغط «أرني مكانه» — ننسخ الرابط ونفتح لك الحقل، والصقه أنت هناك.</span>
+			</DialogDescription>
+		</div>
+		<div class="flex gap-2 px-5 pb-5">
+			<button
+				type="button"
+				onclick={showInvoicePlace}
+				class="apple-press inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-violet-600 text-sm font-bold text-white hover:bg-violet-500"
+			>
+				<ReceiptText class="size-4" />
+				أرني مكانه
+			</button>
+			<button
+				type="button"
+				onclick={() => (invoiceModal = false)}
+				class="apple-press border-border/60 hover:bg-secondary/70 h-11 shrink-0 rounded-xl border px-4 text-sm font-bold"
+			>
+				أرسله كرسالة
+			</button>
+		</div>
+	</DialogContent>
+</Dialog>
+
 {#if typingNames.length}
 	<!-- Under the list, above the composer: the one place it does not push the
-	     conversation around as it appears and disappears. -->
-	<div class="text-muted-foreground mt-1.5 flex items-center gap-1.5 px-1 text-[11px] font-semibold">
-		<span class="flex gap-0.5">
-			<span class="size-1 animate-bounce rounded-full bg-current [animation-delay:-0.3s]"></span>
-			<span class="size-1 animate-bounce rounded-full bg-current [animation-delay:-0.15s]"></span>
-			<span class="size-1 animate-bounce rounded-full bg-current"></span>
+	     conversation around as it appears and disappears. Drawn as the next
+	     message would be — their faces on the others' side, a bubble of dots —
+	     so who is typing is read the same way as who said what. -->
+	<div
+		class="mt-1.5 flex flex-row-reverse items-center gap-2 px-1"
+		transition:fly={{ y: 6, duration: 160 }}
+	>
+		<div class="flex shrink-0 [&>*+*]:-ms-2">
+			{#each typingPeople.slice(0, 3) as p (p.id)}
+				<button
+					type="button"
+					class="rounded-full"
+					aria-label={`ملف ${p.name}`}
+					transition:scale={{ duration: 160, start: 0.5 }}
+					onclick={() => profile.show(p.id, p.name)}
+				>
+					<img src={avatarFor(p.name)} alt="" class="ring-background block size-7 rounded-full ring-2" />
+				</button>
+			{/each}
+		</div>
+		<span class="bg-secondary/70 ring-border/50 text-muted-foreground flex h-7 items-center gap-1 rounded-2xl px-3 ring-1">
+			<span class="size-1.5 animate-bounce rounded-full bg-current [animation-delay:-0.3s]"></span>
+			<span class="size-1.5 animate-bounce rounded-full bg-current [animation-delay:-0.15s]"></span>
+			<span class="size-1.5 animate-bounce rounded-full bg-current"></span>
 		</span>
-		<span>
-			{typingNames.length === 1 ? `${typingNames[0]} يكتب…` : 'عدة أشخاص يكتبون…'}
+		<span class="text-muted-foreground truncate text-[11px] font-semibold">
+			{typingNames.length === 1
+				? `${typingNames[0]} يكتب…`
+				: typingNames.length === 2
+					? `${typingNames[0]} و${typingNames[1]} يكتبان…`
+					: 'عدة أشخاص يكتبون…'}
 		</span>
 	</div>
 {/if}
@@ -1055,9 +1698,94 @@
 				{/each}
 			</div>
 		{/if}
-		<div class="flex items-end gap-2">
+		{#if gifOpen}
+			<GifPicker onPick={pickGif} onClose={() => (gifOpen = false)} anchor={composer} />
+		{/if}
+		{#if emojiOpen}
+			<EmojiPicker onPick={insertEmoji} onClose={() => (emojiOpen = false)} anchor={composer} />
+		{/if}
+		{#if replyingTo}
+			<!-- Who and what the next message answers. ✕ or Escape drops it and
+			     keeps whatever has been typed. -->
+			<div
+				class="bg-secondary/50 border-primary/60 mb-1.5 flex items-center gap-2 rounded-lg border-s-[3px] px-2 py-1"
+				transition:fly={{ y: 6, duration: 140 }}
+			>
+				<Reply class="text-primary size-3.5 shrink-0" />
+				<div class="min-w-0 flex-1">
+					<div class="text-primary text-[10px] font-black">
+						رد على {replyingTo.authorId === auth.user?.id ? 'رسالتك' : replyingTo.author?.name}
+					</div>
+					<div class="text-muted-foreground truncate text-xs">{quoteText(replyingTo)}</div>
+				</div>
+				<button
+					type="button"
+					class="text-muted-foreground hover:text-foreground shrink-0 rounded-full p-1"
+					aria-label="إلغاء الرد"
+					onclick={() => (replyingTo = null)}
+				>
+					<X class="size-3.5" />
+				</button>
+			</div>
+		{/if}
+		{#if gif}
+			<!-- What will go with the next message. The ✕ drops it without
+			     touching whatever has been typed. -->
+			<div class="mb-1.5 flex items-start gap-2">
+				<div class="relative">
+					<img
+						src={gif.previewUrl}
+						alt={gif.title || 'GIF'}
+						class="h-20 max-w-40 rounded-lg object-cover ring-1 ring-border/60"
+					/>
+					<button
+						type="button"
+						class="bg-background/90 text-foreground absolute -top-1.5 -left-1.5 rounded-full p-0.5 shadow ring-1 ring-border"
+						aria-label="إزالة GIF"
+						onclick={() => (gif = null)}
+					>
+						<X class="size-3" />
+					</button>
+				</div>
+				<span class="text-muted-foreground mt-1 text-[10px] font-semibold">
+					أضف نصاً أو أرسل الـGIF وحده
+				</span>
+			</div>
+		{/if}
+		<div bind:this={composer} class="flex items-end gap-2">
+			{#if GIFS_ENABLED}
+			<button
+				type="button"
+				data-gif-toggle
+				class={cn(
+					'border-border/60 text-muted-foreground hover:text-foreground hover:bg-secondary/60 inline-flex h-10 shrink-0 items-center rounded-xl border px-2 text-[11px] font-black tracking-wide transition-colors',
+					(gifOpen || gif) && 'border-primary/40 bg-primary/10 text-primary'
+				)}
+				aria-label="إرسال GIF"
+				aria-expanded={gifOpen}
+				title="GIF"
+				onclick={toggleGif}
+			>
+				GIF
+			</button>
+			{/if}
+			<button
+				type="button"
+				data-emoji-toggle
+				class={cn(
+					'border-border/60 text-muted-foreground hover:text-foreground hover:bg-secondary/60 inline-flex size-10 shrink-0 items-center justify-center rounded-xl border transition-colors',
+					emojiOpen && 'border-primary/40 bg-primary/10 text-primary'
+				)}
+				aria-label="إيموجي"
+				aria-expanded={emojiOpen}
+				title="إيموجي"
+				onclick={toggleEmoji}
+			>
+				<Smile class="size-4.5" />
+			</button>
 			<textarea
 				bind:this={input}
+				onpaste={() => (invoicePasted = true)}
 				bind:value={draft}
 				oninput={onInput}
 				onkeydown={onKeydown}
@@ -1069,7 +1797,7 @@
 			<Button
 				size="icon"
 				class="size-10 shrink-0 rounded-xl"
-				disabled={!draft.trim() || sending}
+				disabled={(!draft.trim() && !gif) || sending}
 				onclick={send}
 				aria-label="إرسال"
 				title={enterSends ? 'إرسال (Enter)' : 'إرسال (Ctrl+Enter)'}

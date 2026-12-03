@@ -12,20 +12,24 @@
 	import { fly } from 'svelte/transition';
 	import { Sheet, SheetContent } from '$lib/components/ui/sheet';
 	import { Button } from '$lib/components/ui/button';
-	import { MessageCircle, X, ArrowRight, Hash, AtSign, Package, ExternalLink, Lock, Trash2, KeyRound, Bell, BellOff } from '@lucide/svelte';
+	import { MessageCircle, X, ArrowRight, Hash, AtSign, Package, ExternalLink, Trash2, Bell, BellOff } from '@lucide/svelte';
 	import { api, type ChatConversation, type ChatUser, type ChatMention, type ChatRoom } from '$lib/api';
 	import { socketStore } from '$lib/stores/socket.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { haptic } from '$lib/utils/haptic';
 	import { cn } from '$lib/utils';
-	import { avatarFor } from '$lib/utils/avatar';
+	import { avatarFor } from '$lib/utils/avatar.svelte';
+	import { invoicePoint } from '$lib/stores/invoicePoint.svelte';
+	import { canLinkManualInvoice } from '$lib/utils/erpInvoiceUrl';
 	import { orderSlug, orderLabel } from '$lib/utils/orderSlug';
 	import { formatPrice } from '$lib/utils/format';
+	import { dayAndTime } from '$lib/utils/chatTime';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
 	import { toast } from 'svelte-sonner';
 	import { playChatIn, playChatMention } from '$lib/utils/chatSound';
 	import ChatThread from '$lib/components/ChatThread.svelte';
+	import { profile } from '$lib/stores/profile.svelte';
 	import { enablePush, disablePush, pushState, syncPush, type PushState } from '$lib/utils/push';
 	import { markTourSeen, CHAT_TOUR_KEY } from '$lib/utils/tour';
 
@@ -55,14 +59,10 @@
 	}: Props = $props();
 
 	let open = $state(false);
+	let invoiceModal = $state(false);
 	let conversations = $state<ChatConversation[]>([]);
 	let roomId = $state<string | null>(null);
 	let rooms = $state<ChatRoom[]>([]);
-	/** The room waiting on its passcode, and what has been typed so far. */
-	let lockPrompt = $state<ChatRoom | null>(null);
-	let passcode = $state('');
-	let unlocking = $state(false);
-	let lockError = $state('');
 	let openId = $state<string | null>(null);
 	let openTitle = $state('');
 	// Opens on الرسائل, not الغرفة: a DM is addressed to one person and is what
@@ -95,6 +95,18 @@
 		toasts = [t, ...toasts.filter((x) => x.id !== t.id)].slice(0, 3);
 		setTimeout(() => dropToast(t.id), TOAST_MS);
 	}
+
+	// The background right-click menu (ContextMenuHost) opens the panel this way:
+	// the chip owns its own open state, and an event keeps the two apart.
+	$effect(() => {
+		const onOpen = () => {
+			haptic(10);
+			open = true;
+			void load();
+		};
+		window.addEventListener('ops:open-chat', onOpen);
+		return () => window.removeEventListener('ops:open-chat', onOpen);
+	});
 
 	function openFromToast(t: Toast) {
 		dropToast(t.id);
@@ -165,7 +177,8 @@
 	});
 
 	$effect(() => {
-		if (!open || !isDesktop) return;
+		// The portalled invoice dialog owns outside clicks and Escape while it is open.
+		if (!open || !isDesktop || invoiceModal) return;
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === 'Escape') open = false;
 		};
@@ -297,6 +310,15 @@
 		return () => navigator.serviceWorker.removeEventListener('message', onMessage);
 	});
 
+	// «رسالة خاصة» on a colleague's card (ProfileSheet): open their DM here.
+	$effect(() => {
+		const want = profile.dm;
+		if (!active || !want) return;
+		profile.dm = null;
+		open = true;
+		void startDm({ id: want.id, name: want.name } as ChatUser);
+	});
+
 	const totalUnread = $derived(conversations.reduce((n, c) => n + (c.unread || 0), 0));
 	const unreadMentions = $derived(mentions.filter((m) => !m.readAt).length);
 	// Per-tab counts: the header badge says there is something, the tabs say
@@ -350,6 +372,29 @@
 		}
 	}
 
+	/**
+	 * The badge after a gap in the live feed.
+	 *
+	 * `chat:unread` is a socket event like any other, so everything that landed
+	 * while this tab was disconnected — a frozen PWA window, a backend rebuild —
+	 * never moved the badge, and the panel opened on a list that was hours old.
+	 * Re-read on a reconnect and whenever the window is looked at again.
+	 */
+	$effect(() => {
+		if (!active || typeof window === 'undefined') return;
+		const offReconnect = socketStore.onReconnect(() => void load());
+		const onVis = () => {
+			if (document.visibilityState === 'visible') void load();
+		};
+		document.addEventListener('visibilitychange', onVis);
+		window.addEventListener('focus', onVis);
+		return () => {
+			offReconnect();
+			document.removeEventListener('visibilitychange', onVis);
+			window.removeEventListener('focus', onVis);
+		};
+	});
+
 	// The badge has to be right before the sheet is ever opened, so this loads on
 	// mount and refreshes on the socket's nudge rather than waiting for a click.
 	// Re-runs when this copy becomes the visible one: a window resized across the
@@ -368,7 +413,9 @@
 			// A mention is addressed to one person and deserves to interrupt; an
 			// ordinary message just moves the badge. Suppressed while that
 			// conversation is on screen — you are already reading it.
-			if (p.mentioned && !watching) playChatMention();
+			// The assistant's quiet notes (an assignment, a reminder) ride on the
+			// assignment's own chime and toast, so they move the badge only.
+			if (p.mentioned && !watching && !p.quiet) playChatMention();
 
 			// Preview card. Only while the panel is shut: with it open the
 			// message is already visible, or one tab away in the list. Order
@@ -409,42 +456,8 @@
 
 	function openRoom(room: ChatRoom) {
 		haptic(10);
-		// A locked room asks for its code first. The server refuses anyway; this
-		// just means the operator sees a prompt instead of an empty thread.
-		if (room.locked) {
-			lockPrompt = room;
-			passcode = '';
-			lockError = '';
-			return;
-		}
 		openId = room.id;
 		openTitle = room.name;
-	}
-
-	/** Put the caret in the box as the prompt appears. */
-	function focusNow(node: HTMLInputElement) {
-		requestAnimationFrame(() => node.focus());
-	}
-
-	async function submitPasscode() {
-		if (!lockPrompt || unlocking) return;
-		unlocking = true;
-		lockError = '';
-		try {
-			const res = await api.chatUnlock(lockPrompt.id, passcode);
-			if (res.success) {
-				const room = lockPrompt;
-				lockPrompt = null;
-				passcode = '';
-				openId = room.id;
-				openTitle = room.name;
-				void load();
-			}
-		} catch (err) {
-			lockError = (err as Error).message || 'رمز غير صحيح';
-		} finally {
-			unlocking = false;
-		}
 	}
 
 	async function pruneOpen() {
@@ -455,19 +468,6 @@
 			void load();
 		} catch (err) {
 			toast.error((err as Error).message || 'تعذّر المسح');
-		}
-	}
-
-	async function changePasscode() {
-		if (!openRoom_) return;
-		const next = prompt('الرمز الجديد (اتركه فارغاً لإزالة القفل):', '');
-		if (next === null) return;
-		try {
-			const res = await api.chatSetPasscode(openRoom_.id, next.trim());
-			toast.success(res.data?.hasPasscode ? 'تم تغيير الرمز' : 'أُزيل القفل');
-			void load();
-		} catch (err) {
-			toast.error((err as Error).message || 'تعذّر تغيير الرمز');
 		}
 	}
 
@@ -526,7 +526,8 @@
 		if (!c.order) return;
 		haptic(10);
 		open = false;
-		void goto(`${base}/order/${orderSlug(c.order as never)}/`);
+		const path = `${base}/order/${orderSlug(c.order)}/`;
+		if (window.location.pathname !== path) void goto(path);
 	}
 
 	/** The conversation currently open, when it is an order thread. */
@@ -534,14 +535,20 @@
 		openId ? (conversations.find((c) => c.id === openId && c.kind === 'ORDER') ?? null) : null
 	);
 
-	/**
-	 * Leave whatever is open. A room with a passcode re-locks behind you, so the
-	 * next visit asks again instead of standing open for the rest of the unlock
-	 * window — which matters most on the shared phone this is likeliest to be.
-	 */
+	const openOrder = $derived(openOrderConv?.order);
+	const canPointInvoice = $derived(canLinkManualInvoice(openOrder) &&
+		(!openOrder?.lockedById || openOrder.lockedById === auth.user?.id));
+
+	$effect(() => {
+		const sid = open && openOrder?.submissionId;
+		if (!sid) return;
+		return socketStore.onSubmissionUpdated((event) => {
+			if (event.submissionId === sid) void load();
+		});
+	});
+
+	/** Leave whatever is open. */
 	function leaveOpen() {
-		const wasLocked = openId ? rooms.find((r) => r.id === openId && r.hasPasscode) : null;
-		if (wasLocked) void api.chatLock(wasLocked.id).catch(() => {});
 		openId = null;
 		openTitle = '';
 	}
@@ -564,13 +571,8 @@
 				: 'غرفة الفريق';
 	}
 
-	const mentionTime = (iso: string) =>
-		new Date(iso).toLocaleString('ar-IQ', {
-			hour: '2-digit',
-			minute: '2-digit',
-			day: '2-digit',
-			month: '2-digit'
-		});
+	// No divider in this list, so the day rides with the time (utils/chatTime).
+	const mentionTime = dayAndTime;
 </script>
 
 <!-- data-chat-trigger: PushPrompt hangs its offer off this exact button. The
@@ -620,57 +622,6 @@
 </button>
 
 {#snippet panelBody()}
-	{#if lockPrompt}
-		<!-- Inside the panel's own DOM, NOT portalled to <body>. A bits-ui sheet
-		     traps focus and sets pointer-events:none on the body, so a prompt
-		     outside it could be seen but never typed into — focus was pulled
-		     straight back to the dialog. Rendered in here it is part of the
-		     dialog, so the trap works for it instead of against it. Positioned
-		     fixed, not absolute: giving the sheet `relative` to anchor it beat
-		     the base `fixed` in the class merge and dropped the whole panel back
-		     into the page as a half-height drawer. -->
-		<div class="pointer-events-auto fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-6" dir="rtl">
-			<div class="bg-card w-full max-w-xs rounded-2xl border p-5 shadow-2xl">
-				<div class="mb-1 flex items-center gap-2">
-					<Lock class="size-4 shrink-0" />
-					<h3 class="text-sm font-black">{lockPrompt.name}</h3>
-				</div>
-				<p class="text-muted-foreground mb-3 text-xs font-semibold">أدخل رمز الدخول</p>
-				<input
-					type="password"
-					inputmode="numeric"
-					bind:value={passcode}
-					use:focusNow
-					onkeydown={(e) => e.key === 'Enter' && submitPasscode()}
-					class="border-border/60 bg-background/60 w-full rounded-xl border px-3 py-2 text-center text-lg font-black tracking-[0.3em] outline-none focus:ring-2 focus:ring-primary/30"
-					autocomplete="off"
-				/>
-				{#if lockError}
-					<p class="mt-2 text-center text-[11px] font-bold text-rose-600">{lockError}</p>
-				{/if}
-				<div class="mt-3 flex gap-2">
-					<Button
-						variant="outline"
-						class="h-10 flex-1 text-xs font-bold"
-						onclick={() => {
-							lockPrompt = null;
-							passcode = '';
-						}}
-					>
-						إلغاء
-					</Button>
-					<Button
-						class="h-10 flex-1 text-xs font-bold"
-						disabled={!passcode || unlocking}
-						onclick={submitPasscode}
-					>
-						دخول
-					</Button>
-				</div>
-			</div>
-		</div>
-	{/if}
-
 		<div
 			class="bg-card flex shrink-0 items-center justify-between gap-2 border-b px-3 pb-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]"
 		>
@@ -689,16 +640,6 @@
 						title="مسح كل الرسائل"
 					>
 						<Trash2 class="size-3.5" /> مسح
-					</button>
-				{/if}
-				{#if openRoom_?.isOwner}
-					<button
-						type="button"
-						class="text-muted-foreground hover:text-primary inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold"
-						onclick={changePasscode}
-						title="تغيير رمز الغرفة"
-					>
-						<KeyRound class="size-3.5" />
 					</button>
 				{/if}
 				{#if openOrderConv}
@@ -753,7 +694,14 @@
 				     deliberate act, so the keyboard appearing is what was wanted. -->
 				<ChatThread
 					conversationId={openId}
+					bind:invoiceModal
 					heightClass="flex-1 min-h-0"
+					orderId={openOrderConv?.order?.id ?? null}
+					onPointInvoice={canPointInvoice ? () => {
+						if (!openOrderConv?.order) return;
+						invoicePoint.request(openOrderConv.order.id);
+						openOrderOf(openOrderConv);
+					} : undefined}
 					autofocus
 					onNavigate={() => (open = false)}
 				/>
@@ -849,11 +797,7 @@
 								class="hover:bg-secondary/60 flex w-full items-center gap-3 rounded-xl border border-border/60 p-3 text-right transition-colors"
 								onclick={() => openRoom(room)}
 							>
-								{#if room.hasPasscode}
-									<Lock class="text-muted-foreground size-4 shrink-0" />
-								{:else}
-									<Hash class="text-muted-foreground size-4 shrink-0" />
-								{/if}
+								<Hash class="text-muted-foreground size-4 shrink-0" />
 								<div class="min-w-0 flex-1">
 									<div class="flex items-center gap-1.5">
 										<span class="truncate text-sm font-black">{room.name}</span>
@@ -943,12 +887,12 @@
 										/>
 										<AtSign class="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
 										<span class="text-xs font-black">{m.message.author?.name}</span>
-										<span class="text-muted-foreground text-[10px] font-semibold tabular-nums">
+										<span dir="ltr" class="text-muted-foreground text-[10px] font-semibold tabular-nums">
 											{mentionTime(m.createdAt)}
 										</span>
 									</div>
 									<span class="text-muted-foreground line-clamp-2 text-xs font-semibold whitespace-pre-line">
-										{m.message.body ?? 'حُذفت الرسالة'}
+										{m.message.body === null ? 'حُذفت الرسالة' : m.message.body || 'GIF 🎞️'}
 									</span>
 									{#if m.message.conversation?.submission}
 										<span class="text-[10px] font-bold text-primary">
@@ -1101,7 +1045,8 @@
 		<div
 			use:portal
 			bind:this={panelEl}
-			class="fixed z-[60] flex w-[24rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-2xl border border-border/60 bg-popover shadow-2xl ring-1 ring-black/5"
+			data-float-host
+			class="fixed {invoiceModal ? 'z-40' : 'z-[60]'} flex w-[24rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-2xl border border-border/60 bg-popover shadow-2xl ring-1 ring-black/5"
 			style="top: {pos.top}px; right: {pos.right}px; height: min(32rem, calc(100vh - {pos.top}px - 16px));"
 			dir="rtl"
 		>

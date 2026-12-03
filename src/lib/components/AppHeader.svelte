@@ -3,16 +3,20 @@
 	import { fly } from 'svelte/transition';
 	import { Button } from '$lib/components/ui/button';
 	import { Badge } from '$lib/components/ui/badge';
-	import { LogOut, RefreshCw, Search, Sun, Moon, Plus, MoreHorizontal, Scale } from '@lucide/svelte';
+	import { LogOut, RefreshCw, Sun, Moon, Plus, MoreHorizontal, Scale, Volume2, VolumeX, ScanLine, X } from '@lucide/svelte';
+	import Search from '$lib/components/Search.svelte';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
+	import { uiSound } from '$lib/utils/uiSound.svelte';
 	import { haptic } from '$lib/utils/haptic';
 	import WalletChip from '$lib/components/WalletChip.svelte';
 	import DriversWalletChip from '$lib/components/DriversWalletChip.svelte';
 	import PickupChip from '$lib/components/PickupChip.svelte';
 	import RemindersChip from '$lib/components/RemindersChip.svelte';
 	import ChatChip from '$lib/components/ChatChip.svelte';
+	import DraftsChip from '$lib/components/DraftsChip.svelte';
+	import MeChip from '$lib/components/MeChip.svelte';
 	import RetroClock from '$lib/components/RetroClock.svelte';
 
 	type Props = {
@@ -20,7 +24,14 @@
 		connected?: boolean;
 		refreshing?: boolean;
 		onRefresh?: () => void;
-		onSearchToggle?: () => void;
+		/** The search is the header's lens (Search.svelte, Bencho's Seek): both
+		 *  bars draw one, bound to the same query and open state. */
+		searchOpen?: boolean;
+		searchQuery?: string;
+		/** Enter in the field — a barcode gun types the digits and presses it. */
+		onSearchEnter?: (query: string) => void;
+		/** The camera scan, from the open field's far end. */
+		onScan?: () => void;
 		onNew?: () => void;
 	};
 	let deskMenuOpen = $state(false);
@@ -61,8 +72,21 @@
 		};
 	});
 
-	let { count = 0, connected = false, refreshing = false, onRefresh, onSearchToggle, onNew }: Props =
-		$props();
+	let {
+		count = 0,
+		connected = false,
+		refreshing = false,
+		onRefresh,
+		searchOpen = $bindable(false),
+		searchQuery = $bindable(''),
+		onSearchEnter,
+		onScan,
+		onNew
+	}: Props = $props();
+
+	// The phone's field opens over the other circles, gutter to gutter.
+	let vw = $state(typeof window !== 'undefined' ? window.innerWidth : 390);
+	let phoneSeek = $state<ReturnType<typeof Search> | null>(null);
 
 	// Spin the refresh icon for at least a moment even when the fetch is instant,
 	// so the tap always registers visually.
@@ -100,12 +124,12 @@
 
 	// Shared glass-circle style for the mobile floating buttons.
 	const circle =
-		'apple-press flex size-11 shrink-0 items-center justify-center rounded-full border border-border/40 bg-card/75 supports-[backdrop-filter]:bg-card/60 shadow-[0_6px_20px_rgb(0_0_0/0.2)] ring-1 ring-inset ring-white/15 backdrop-blur-2xl backdrop-saturate-200 transition-all duration-150 active:scale-95';
+		'apple-press flex size-11 shrink-0 items-center justify-center rounded-full border border-border/40 bg-card/75 supports-[backdrop-filter]:bg-card/60 shadow-[0_6px_20px_rgb(0_0_0/0.2)] ring-1 ring-inset ring-white/15 dark:backdrop-blur-2xl dark:backdrop-saturate-200 transition-all duration-150 active:scale-95';
 </script>
 
 <!-- ===================== Desktop bar (lg+) ===================== -->
 <header
-	class="bg-card/70 border-border supports-[backdrop-filter]:bg-card/60 sticky top-0 z-30 hidden items-center justify-between gap-2 border-b px-3 py-2.5 backdrop-blur-xl backdrop-saturate-150 lg:flex relative"
+	class="ops-header bg-card/95 dark:bg-card/70 border-border dark:supports-[backdrop-filter]:bg-card/60 sticky top-0 z-30 hidden items-center justify-between gap-2 border-b px-3 py-2.5 dark:backdrop-blur-xl dark:backdrop-saturate-150 lg:flex relative"
 >
 	<div class="flex min-w-0 items-center gap-2">
 		<img src="{base}/icons/icon-192.png" alt="OPS" class="size-7 rounded-lg" />
@@ -142,7 +166,7 @@
 		     recedes when there is nothing waiting, so the chip quietly becomes
 		     just a clock without changing shape or moving anything. -->
 		<div
-			class="border-border/60 bg-card/60 pointer-events-auto inline-flex h-9 items-center divide-x divide-border/40 overflow-hidden rounded-xl border shadow-xs ring-1 ring-white/10 ring-inset backdrop-blur-2xl backdrop-saturate-200 rtl:divide-x-reverse"
+			class="border-border/60 bg-card/60 pointer-events-auto inline-flex h-9 items-center divide-x divide-border/40 overflow-hidden rounded-xl border shadow-xs ring-1 ring-white/10 ring-inset dark:backdrop-blur-2xl dark:backdrop-saturate-200 rtl:divide-x-reverse"
 		>
 			<RetroClock flat />
 			<PickupChip flat />
@@ -171,7 +195,7 @@
 		     Each half keeps its own colour and its own sheet — they are still
 		     two different questions, just one object. -->
 		<div
-			class="border-border/60 bg-card/60 inline-flex h-9 shrink-0 flex-col justify-center divide-y divide-border/40 overflow-hidden rounded-xl border shadow-xs ring-1 ring-white/10 ring-inset backdrop-blur-2xl backdrop-saturate-200"
+			class="border-border/60 bg-card/60 inline-flex h-9 shrink-0 flex-col justify-center divide-y divide-border/40 overflow-hidden rounded-xl border shadow-xs ring-1 ring-white/10 ring-inset dark:backdrop-blur-2xl dark:backdrop-saturate-200"
 		>
 			<WalletChip flat />
 			<DriversWalletChip flat />
@@ -192,6 +216,7 @@
 				<Scale class="size-5" />
 			</Button>
 		{/if}
+		<DraftsChip surface="desktop" class="h-9 rounded-xl px-2.5" />
 		{#if onNew}
 			<!-- The one filled control in the bar, and the only thing here that
 			     CREATES rather than reveals. It keeps the primary fill but takes
@@ -208,23 +233,10 @@
 				<Plus class="size-4" /> جديد
 			</Button>
 		{/if}
-		<!-- Grows from an icon to an invitation on hover or keyboard focus. The
-		     label animates its max-width and margin rather than being toggled, so
-		     the button slides open instead of the row jumping when a word appears
-		     in it. Width is the only thing that moves — the icon stays put. -->
-		<button
-			type="button"
-			class="group apple-press hover:bg-secondary/70 focus-visible:bg-secondary/70 inline-flex h-9 shrink-0 items-center rounded-xl px-2.5 text-sm font-bold transition-colors outline-none"
-			aria-label="بحث"
-			onclick={() => tap(onSearchToggle)}
-		>
-			<Search class="size-5 shrink-0" />
-			<span
-				class="ms-0 max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 ease-out group-hover:ms-1.5 group-hover:max-w-[9rem] group-hover:opacity-100 group-focus-visible:ms-1.5 group-focus-visible:max-w-[9rem] group-focus-visible:opacity-100 motion-reduce:transition-none"
-			>
-				تدور على شي؟
-			</span>
-		</button>
+		<!-- The desktop search is not in this bar: it sits at the top of the order
+		     list (routes/+page.svelte), beside the cards it filters, so typing a
+		     name and reading the results is one place to look rather than across
+		     the screen. The phone keeps its circle below. -->
 		<!-- Theme and logout behind one menu: neither is pressed during a shift,
 		     and each was spending a permanent slot in the row to say so. Refresh
 		     is gone from this bar entirely — useRefresh already reloads on the
@@ -272,6 +284,18 @@
 					<button
 						type="button"
 						role="menuitem"
+						class="hover:bg-secondary/70 flex items-center gap-2 rounded-xl px-3 py-2 text-right text-sm font-bold"
+						onclick={() => { deskMenuOpen = false; tap(() => uiSound.toggle()); }}
+					>
+						{#if uiSound.enabled}
+							<VolumeX class="size-4" /> كتم أصوات اللمس
+						{:else}
+							<Volume2 class="size-4" /> تشغيل أصوات اللمس
+						{/if}
+					</button>
+					<button
+						type="button"
+						role="menuitem"
 						class="flex items-center gap-2 rounded-xl px-3 py-2 text-right text-sm font-bold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
 						onclick={() => { deskMenuOpen = false; tap(() => auth.logout()); }}
 					>
@@ -280,24 +304,51 @@
 				</div>
 			</div>
 		{/if}
+		<!-- Me, at the bar's end: my face, its ring my place in the turn
+		     (order assignment); it opens my card. -->
+		<MeChip class="ms-1" />
 		</div>
 	</div>
 </header>
 
 <!-- ============ Mobile floating glass circles (no top bar) ============ -->
 <!-- Three circles pinned to the top-start (right, in RTL); content scrolls
-     under them. Search expands the field below, ＋ opens the new-order form,
+     under them. Search opens into its own field, ＋ opens the new-order form,
      and the menu circle holds refresh / theme / wallet / connection / logout. -->
 <div
 	class="fixed inset-x-0 top-0 z-40 flex items-center justify-between px-3 pt-[max(0.6rem,env(safe-area-inset-top))] lg:hidden"
 >
-	<!-- Search — top-start corner (right in RTL) -->
-	<button type="button" class={circle} aria-label="بحث" onclick={() => tap(onSearchToggle)}>
-		<Search class="size-5" />
-	</button>
+	<!-- Search — top-start corner (right in RTL). The circle opens INTO the
+	     field, pinned by its right edge, over the other circles; they are
+	     back when it closes. -->
+	<div class="relative size-11 shrink-0">
+		<div class="absolute start-0 top-0 z-10">
+			<Search
+				bind:this={phoneSeek}
+				bind:value={searchQuery}
+				bind:open={searchOpen}
+				shut={44}
+				width={Math.max(44, vw - 24)}
+				give={20}
+				label="بحث"
+				placeholder="ابحث: اسم، هاتف، مدينة، رقم…"
+				style="--pane: color-mix(in oklch, var(--card) 92%, transparent); --sek-shadow: 0 6px 20px rgb(0 0 0 / 0.2)"
+				onEnter={(q) => onSearchEnter?.(q)}
+			>
+				{#snippet tail()}
+					{@render searchTail(phoneSeek)}
+				{/snippet}
+			</Search>
+		</div>
+	</div>
 
-	<!-- Chat + ＋New + Menu — top-end corner (left in RTL) -->
-	<div class="flex items-center gap-2">
+	<!-- Chat + ＋New + Menu — top-end corner (left in RTL). They step out while
+	     the search field lies over them, rather than showing through its glass. -->
+	<div
+		class="flex items-center gap-2 transition-opacity duration-200 {searchOpen
+			? 'pointer-events-none opacity-0'
+			: ''}"
+	>
 	<!-- Out of the overflow menu and onto the bar: messages arrive while you
 	     work, and a badge nobody can see until they open a menu is not a badge.
 	     Sized as a header circle so it reads as part of the bar, not a chip
@@ -307,6 +358,8 @@
 		iconClass="size-5"
 		surface="mobile"
 	/>
+
+	<DraftsChip surface="mobile" class="size-11 rounded-full shadow-[0_6px_20px_rgb(0_0_0/0.2)]" />
 
 	{#if onNew}
 		<button
@@ -340,7 +393,7 @@
 			></button>
 			<div
 				transition:fly={{ y: -8, duration: 150 }}
-				class="border-border/40 bg-card/85 supports-[backdrop-filter]:bg-card/75 absolute end-0 top-full z-50 mt-2 flex w-52 origin-top-left flex-col gap-0.5 rounded-2xl border p-1.5 shadow-[0_12px_36px_rgb(0_0_0/0.28)] ring-1 ring-inset ring-white/15 backdrop-blur-2xl backdrop-saturate-200"
+				class="border-border/40 bg-card/85 supports-[backdrop-filter]:bg-card/75 absolute end-0 top-full z-50 mt-2 flex w-52 origin-top-left flex-col gap-0.5 rounded-2xl border p-1.5 shadow-[0_12px_36px_rgb(0_0_0/0.28)] ring-1 ring-inset ring-white/15 dark:backdrop-blur-2xl dark:backdrop-saturate-200"
 				role="menu"
 			>
 				<!-- Wallet + driver-debt chips: each shows a total and opens its dialog -->
@@ -388,6 +441,18 @@
 						<Moon class="size-4" /> وضع داكن
 					{/if}
 				</button>
+				<button
+					type="button"
+					role="menuitem"
+					class="hover:bg-accent flex items-center gap-2.5 rounded-xl px-3 py-2 text-start text-sm font-semibold transition-colors"
+					onclick={() => { closeMenu(); tap(() => uiSound.toggle()); }}
+				>
+					{#if uiSound.enabled}
+						<VolumeX class="size-4" /> كتم أصوات اللمس
+					{:else}
+						<Volume2 class="size-4" /> تشغيل أصوات اللمس
+					{/if}
+				</button>
 
 				<!-- Live-connection status, moved out of the (now removed) top bar -->
 				<div class="text-muted-foreground flex items-center gap-2.5 px-3 py-1.5 text-xs font-semibold">
@@ -412,5 +477,39 @@
 			</div>
 		{/if}
 		</div>
+		<!-- Me (order assignment): the last circle, the same face as on desktop. -->
+		<MeChip size={40} class="rounded-full bg-card/75 shadow-[0_6px_20px_rgb(0_0_0/0.2)]" />
 	</div>
 </div>
+
+<svelte:window bind:innerWidth={vw} />
+
+<!-- The open field's far end: clear, then the camera scan. Both keep the caret
+     in the field (pointerdown is cancelled), so a clear goes on typing and the
+     field does not close under the finger that pressed them. -->
+{#snippet searchTail(seek: ReturnType<typeof Search> | null)}
+	{#if searchQuery}
+		<button
+			type="button"
+			class="hover:text-foreground grid size-7 place-items-center rounded-full transition-colors"
+			aria-label="مسح البحث"
+			onpointerdown={(e) => e.preventDefault()}
+			onclick={() => {
+				searchQuery = '';
+				seek?.focus();
+			}}
+		>
+			<X class="size-4" />
+		</button>
+	{/if}
+	<button
+		type="button"
+		class="hover:text-foreground grid size-7 place-items-center rounded-full transition-colors"
+		aria-label="مسح ملصق"
+		title="امسح ملصق الطلب بالكاميرا"
+		onpointerdown={(e) => e.preventDefault()}
+		onclick={() => tap(onScan)}
+	>
+		<ScanLine class="size-4" />
+	</button>
+{/snippet}

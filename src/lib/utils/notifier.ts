@@ -6,8 +6,10 @@ function ensureAudio(): HTMLAudioElement | null {
 	if (typeof Audio === 'undefined') return null;
 	if (!audio) {
 		try {
-			audio = new Audio(`${base}/sounds/new-order.mp3`);
-			audio.volume = 0.6;
+			// A new name, not the old file overwritten: the old URL is held in
+			// browser and service-worker caches for hours.
+			audio = new Audio(`${base}/sounds/new-order-orbit-v2.mp3`);
+			audio.volume = 0.3;
 		} catch {
 			audio = null;
 		}
@@ -15,14 +17,42 @@ function ensureAudio(): HTMLAudioElement | null {
 	return audio;
 }
 
+// The chime runs about twelve seconds, and it plays on opening the panel when
+// orders are waiting, so it has to be stoppable. Any tap, click or key while it
+// plays stops it: whoever is touching the panel has heard it. Closing the toast
+// that came with it counts, since that is a tap too.
+const SILENCE_EVENTS = ['pointerdown', 'keydown'] as const;
+
+function disarmSilence(): void {
+	for (const type of SILENCE_EVENTS) window.removeEventListener(type, stopNewOrderSound, true);
+	audio?.removeEventListener('ended', disarmSilence);
+}
+
+export function stopNewOrderSound(): void {
+	disarmSilence();
+	if (!audio) return;
+	try {
+		audio.pause();
+		audio.currentTime = 0;
+	} catch {
+		/* ignore */
+	}
+}
+
 export function playNewOrderSound(): void {
 	const a = ensureAudio();
 	if (!a) return;
 	try {
 		a.currentTime = 0;
-		void a.play().catch(() => {
-			/* autoplay blocked */
-		});
+		void a
+			.play()
+			.then(() => {
+				for (const type of SILENCE_EVENTS) window.addEventListener(type, stopNewOrderSound, true);
+				a.addEventListener('ended', disarmSilence);
+			})
+			.catch(() => {
+				/* autoplay blocked */
+			});
 	} catch {
 		/* ignore */
 	}
@@ -34,8 +64,11 @@ function ensureReminderAudio(): HTMLAudioElement | null {
 	if (typeof Audio === 'undefined') return null;
 	if (!reminderAudio) {
 		try {
-			reminderAudio = new Audio(`${base}/sounds/reminder-alarm.mp3`);
-			reminderAudio.volume = 0.7;
+			// A calm three-note bell (E–G♯–B, twice, ~3s), synthesised for this
+			// panel on 2026-11-23 to replace the old alarm, which read as a joke.
+			// Reminders and the end-of-day check (ClosingCheck) both use it.
+			reminderAudio = new Audio(`${base}/sounds/alert-chime.mp3`);
+			reminderAudio.volume = 0.8;
 		} catch {
 			reminderAudio = null;
 		}

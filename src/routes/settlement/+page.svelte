@@ -44,7 +44,8 @@
 		Lock,
 		FileText,
 		PackageSearch,
-		Bookmark
+		Bookmark,
+		Users
 	} from '@lucide/svelte';
 	import AnimatedNumber from '$lib/components/AnimatedNumber.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
@@ -134,7 +135,7 @@
 		}
 	}
 
-	const PAYABLE: SettlementVerdict[] = ['MATCH', 'MATCH_ABSORBED', 'DELIVERY_GAP'];
+	const PAYABLE: SettlementVerdict[] = ['MATCH', 'MATCH_ABSORBED', 'DELIVERY_GAP', 'DROPSHIP_SHARE'];
 
 	/** Opened in the ERP but not yet confirmed paid there. */
 	const pendingMarks = $derived(
@@ -203,6 +204,18 @@
 			tone: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
 			action: 'الوسيط خصم أجرة توصيل أعلى مما حُسب على الزبون — الفرق علينا. سجّل التسديد.'
 		},
+		DROPSHIP_SHARE: {
+			label: 'دروبشيب — حصة الموزع',
+			tone: 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300',
+			action:
+				'الواصل أكبر من الفاتورة لأن الفاتورة بسعر الجملة — الفرق حصة الموزع. استلم الصافي كاملاً على حسابه، وتبقى الحصة رصيداً له.'
+		},
+		ON_ACCOUNT: {
+			label: 'على الحساب — شهري',
+			tone: 'border-slate-500/35 bg-slate-500/10 text-slate-700 dark:text-slate-300',
+			action:
+				'بضاعة على حساب الموزع تُسدّد شهرياً — الوسيط حصّل التوصيل فقط. لا تسجّل دفعة من هذه الوجبة؛ الفاتورة تبقى على الموزع.'
+		},
 		PAID: {
 			label: 'مدفوعة',
 			tone: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
@@ -263,9 +276,7 @@
 	const visibleLines = $derived.by(() => {
 		const lines = detail?.lines ?? [];
 		if (filter === 'toRecord')
-			return lines.filter((l) =>
-				['MATCH', 'MATCH_ABSORBED', 'DELIVERY_GAP'].includes(l.verdict)
-			);
+			return lines.filter((l) => PAYABLE.includes(l.verdict));
 		if (filter === 'paid') return lines.filter((l) => l.verdict === 'PAID');
 		if (filter === 'returned') return lines.filter((l) => l.verdict === 'RETURNED');
 		if (filter === 'attention') return lines.filter((l) => ATTENTION.includes(l.verdict));
@@ -470,6 +481,19 @@
 
 	<!-- ============================ Batch list ============================ -->
 	{:else if !selectedId}
+		<a
+			href="{base}/settlement/resellers/"
+			class="apple-press border-border/50 bg-card/60 mb-3 flex items-center gap-3 rounded-2xl border p-3 backdrop-blur-xl transition active:scale-[0.99]"
+		>
+			<Users class="size-5 shrink-0 text-violet-600 dark:text-violet-400" />
+			<div class="min-w-0 flex-1">
+				<div class="text-sm font-black">حسابات الموزعين</div>
+				<div class="text-muted-foreground text-[11px] font-semibold">
+					رصيد كل موزع في الـERP مقابل دفتره في Genelog
+				</div>
+			</div>
+			<ArrowRight class="text-muted-foreground size-4 shrink-0 rotate-180" />
+		</a>
 		{#if listTotals && !loadingList}
 			<div class="mb-3 grid grid-cols-2 gap-2">
 				<div class="border-border/50 bg-card/60 rounded-2xl border p-3 backdrop-blur-xl">
@@ -616,6 +640,12 @@
 							<AnimatedNumber value={t.toRecordAmount} format={formatPrice} /> د.ع
 							<span class="text-[11px] font-bold">({t.toRecord} فاتورة)</span>
 						</div>
+						{#if t.dropship > 0}
+							<div class="mt-1 text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+								منها {t.dropship} {t.dropship === 1 ? 'طلب دروبشيب' : 'طلبات دروبشيب'}: يصل معها
+								{formatPrice(t.dropshipShareAmount)} د.ع حصة موزعين — تُستلم على حساباتهم وتبقى رصيداً لهم.
+							</div>
+						{/if}
 						{#if t.absorbed > 0}
 							<div class="mt-1 text-[11px] font-semibold text-sky-700/80 dark:text-sky-300/80">
 								الواصل نقداً منها {formatPrice(t.toRecordCash)} د.ع — {t.absorbed}
@@ -794,6 +824,77 @@
 								</div>
 							</div>
 
+							{#if line.dropship}
+								{@const d = line.dropship}
+								<!-- A dropship parcel's cash, split three ways: the invoice, the
+								     reseller's share, and our commission out of that share. -->
+								<div class="mt-2 rounded-xl border border-violet-500/30 bg-violet-500/5 p-2.5 text-[11px] font-semibold tabular-nums">
+									<div class="mb-1 text-[10px] font-black text-violet-700 dark:text-violet-300">
+										دروبشيب{d.resellerName ? ` — ${d.resellerName}` : ''}
+									</div>
+									<div class="flex justify-between"><span>الواصل من الوسيط</span><span>{formatPrice(line.net)}</span></div>
+									<div class="flex justify-between"><span>فاتورة الموزع (جملة)</span><span>− {formatPrice(line.erp?.total ?? 0)}</span></div>
+									<div class="mt-0.5 flex justify-between border-t border-dashed pt-0.5 font-black text-violet-700 dark:text-violet-300">
+										<span>حصة الموزع</span><span>{formatPrice(d.share)}</span>
+									</div>
+									{#if d.commission}
+										<div class="text-muted-foreground flex justify-between">
+											<span>منها عمولتنا ← الإيرادات</span><span>{formatPrice(d.commission)}</span>
+										</div>
+										<div class="text-foreground flex justify-between font-bold">
+											<span>تبقى رصيداً للموزع</span><span>{formatPrice(d.toReseller ?? 0)}</span>
+										</div>
+									{/if}
+									{#if d.absorbedDelivery}
+										<div class="text-muted-foreground mt-1">توصيل مجاني بعرض: دفعنا أجرته {formatPrice(d.absorbedDelivery)} د.ع.</div>
+									{/if}
+									{#if d.shareGap}
+										<div class="mt-1 text-amber-700 dark:text-amber-300">
+											هامش الموزع في Genelog {formatPrice(d.margin ?? 0)} د.ع — يختلف عن الحصة بـ
+											{formatPrice(Math.abs(d.shareGap))} د.ع، غالباً أجرة توصيل غير التي حسبها الموزع على زبونه.
+										</div>
+									{:else if d.ledgerFound === false}
+										<div class="mt-1 text-amber-700 dark:text-amber-300">
+											لا يوجد هامش لهذا الطلب في دفتر الموزع بعد — يُسجَّل عند التسليم.
+										</div>
+									{:else if d.ledgerFound === null}
+										<div class="text-muted-foreground mt-1">تعذّرت قراءة دفتر الموزع — العمولة غير معروفة.</div>
+									{/if}
+
+									{#if line.verdict === 'DROPSHIP_SHARE'}
+										<ol class="text-muted-foreground mt-1.5 list-inside list-decimal space-y-0.5 leading-relaxed">
+											<li>سند قبض بـ{formatPrice(line.net)} من حساب الموزع إلى الصندوق.</li>
+											<li>يُخصَّص منه {formatPrice(line.erp?.total ?? 0)} لفاتورة {line.erp?.serial ?? ''}.</li>
+											<li>
+												يبقى {formatPrice(d.share)} رصيداً له{d.commission
+													? `، تُنقل منه عمولتنا ${formatPrice(d.commission)} للإيرادات`
+													: ''}.
+											</li>
+										</ol>
+									{:else if line.verdict === 'PAID'}
+										<div class="text-muted-foreground mt-1.5 leading-relaxed">
+											الفاتورة مسدّدة — تأكد أن الحصة سُجّلت رصيداً على حساب الموزع، لا أنها بقيت خارج الدفاتر.
+										</div>
+									{/if}
+
+									{#if d.receiptNote}
+										<button
+											type="button"
+											class="apple-press mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300"
+											onclick={() => copy(d.receiptNote!)}
+											title="نسخ ملاحظة السند"
+										>
+											{d.receiptNote}
+											{#if copied === d.receiptNote}
+												<Check class="size-3.5 text-emerald-600" />
+											{:else}
+												<Copy class="size-3.5 opacity-70" />
+											{/if}
+										</button>
+									{/if}
+								</div>
+							{/if}
+
 							{#if line.verdict === 'MISMATCH' && line.diff !== null}
 								<div class="mt-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300">
 									فرق {formatPrice(Math.abs(line.diff))} د.ع — فاتورة الـERP {line.diff > 0 ? 'أكبر من' : 'أصغر من'} صافي الوسيط.
@@ -808,7 +909,7 @@
 										{formatPrice(line.net)} د.ع مقابل فاتورة {formatPrice(line.erp?.total ?? 0)} د.ع.
 									</span>
 								</div>
-							{:else if line.verdict !== 'PAID' && line.verdict !== 'MATCH'}
+							{:else if !['PAID', 'MATCH', 'DROPSHIP_SHARE'].includes(line.verdict)}
 								<div class="text-muted-foreground mt-2 flex items-start gap-1.5 text-[11px] font-semibold">
 									{#if line.verdict === 'RETURNED'}
 										<CornerUpLeft class="mt-0.5 size-3.5 shrink-0" />
@@ -834,7 +935,7 @@
 										onclick={() => markOpened(line)}
 									>
 										<ExternalLink class="size-3.5" />
-										{#if ['MATCH', 'MATCH_ABSORBED', 'DELIVERY_GAP'].includes(line.verdict)}
+										{#if PAYABLE.includes(line.verdict)}
 											سجّل الدفعة في الـERP
 										{:else if line.erp}
 											فاتورة الـERP
